@@ -580,12 +580,15 @@ LinkerScript::computeInputSections(const InputSectionDescription *cmd,
             cast<InputSection>(sec)->getRelocatedSection())
           continue;
 
-        // Check the name early to improve performance in the common case.
-        if (!pat.sectionPat.match(sec->name))
-          continue;
-
+        // Check file patterns (which cache the last InputFile* across
+        // contiguous object-file sections) and ELF flags before matching the
+        // section name to avoid expensive StringMatcher/GlobPattern matching
+        // on non-matching input files.
         if (!cmd->matchesFile(*sec->file) || pat.excludesFile(*sec->file) ||
             !flagsMatch(sec))
+          continue;
+
+        if (!pat.sectionPat.match(sec->name))
           continue;
 
         if (sec->parent) {
