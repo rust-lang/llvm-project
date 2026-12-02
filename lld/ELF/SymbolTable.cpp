@@ -16,6 +16,7 @@
 #include "SymbolTable.h"
 #include "Config.h"
 #include "InputFiles.h"
+#include "InputSection.h"
 #include "Symbols.h"
 #include "lld/Common/Memory.h"
 #include "lld/Common/Strings.h"
@@ -249,6 +250,34 @@ void SymbolTable::handleDynamicList() {
 
     for (Symbol *sym : syms)
       sym->isExported = sym->inDynamicList = true;
+  }
+}
+
+void SymbolTable::handleDynamicLiveList() {
+  auto isLiveDefined = [](const Symbol *sym) -> bool {
+    auto *d = dyn_cast<Defined>(sym);
+    if (!d)
+      return false;
+    SectionBase *sec = d->section;
+    if (!sec)
+      return true;
+    if (!sec->isLive())
+      return false;
+    if (auto *s = dyn_cast<MergeInputSection>(sec))
+      return s->getSectionPiece(d->value).live;
+    return true;
+  };
+
+  SmallVector<Symbol *, 0> syms;
+  for (SymbolVersion &ver : ctx.arg.dynamicLiveList) {
+    if (ver.hasWildcard)
+      syms = findAllByVersion(ver, /*includeNonDefault=*/true);
+    else
+      syms = findByVersion(ver);
+
+    for (Symbol *sym : syms)
+      if (isLiveDefined(sym) && sym->computeBinding(ctx) != STB_LOCAL)
+        sym->isExported = sym->inDynamicList = true;
   }
 }
 

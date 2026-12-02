@@ -14,6 +14,7 @@
 
 namespace lld::elf {
 struct Ctx;
+struct SymbolVersion;
 
 // Parses a linker script. Calling this function updates
 // lld::elf::config and lld::elf::script.
@@ -23,6 +24,8 @@ void readLinkerScript(Ctx &ctx, MemoryBufferRef mb);
 void readVersionScript(Ctx &ctx, MemoryBufferRef mb);
 
 void readDynamicList(Ctx &ctx, MemoryBufferRef mb);
+void readDynamicList(Ctx &ctx, MemoryBufferRef mb,
+                     llvm::SmallVectorImpl<SymbolVersion> &out);
 
 // Parses the defsym expression.
 void readDefsym(Ctx &ctx, MemoryBufferRef mb);

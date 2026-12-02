@@ -2008,6 +2008,15 @@ static void readConfigs(Ctx &ctx, opt::InputArgList &args) {
     if (std::optional<MemoryBufferRef> buffer = readFile(ctx, arg->getValue()))
       readDynamicList(ctx, *buffer);
 
+  for (auto *arg : args.filtered(OPT_export_dynamic_live_symbol))
+    ctx.arg.dynamicLiveList.push_back(
+        {arg->getValue(), /*isExternCpp=*/false,
+         /*hasWildcard=*/hasWildcard(arg->getValue())});
+
+  for (auto *arg : args.filtered(OPT_export_dynamic_live_symbol_list))
+    if (std::optional<MemoryBufferRef> buffer = readFile(ctx, arg->getValue()))
+      readDynamicList(ctx, *buffer, ctx.arg.dynamicLiveList);
+
   for (auto *arg : args.filtered(OPT_version_script))
     if (std::optional<std::string> path = searchScript(ctx, arg->getValue())) {
       if (std::optional<MemoryBufferRef> buffer = readFile(ctx, *path))
@@ -3527,6 +3536,9 @@ template <class ELFT> void LinkerDriver::link(opt::InputArgList &args) {
 
   // Garbage collection and removal of shared symbols from unused shared objects.
   markLive<ELFT>(ctx);
+
+  if (!ctx.arg.relocatable && ctx.hasDynsym && !ctx.arg.dynamicLiveList.empty())
+    ctx.symtab->handleDynamicLiveList();
 
   if (canHaveMemtagGlobals(ctx)) {
     llvm::TimeTraceScope timeScope("Process memory tagged symbols");

@@ -57,6 +57,7 @@ public:
   Symbol *find(StringRef name);
 
   void handleDynamicList();
+  void handleDynamicLiveList();
 
   Symbol *addUnusedUndefined(StringRef name,
                              uint8_t binding = llvm::ELF::STB_GLOBAL);

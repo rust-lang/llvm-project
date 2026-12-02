@@ -49,7 +49,7 @@ public:
 
   void readLinkerScript();
   void readVersionScript();
-  void readDynamicList();
+  void readDynamicList(SmallVectorImpl<SymbolVersion> &out);
   void readDefsym();
 
 private:
@@ -183,7 +183,7 @@ static ExprValue bitOr(LinkerScript &s, ExprValue a, ExprValue b) {
           (a.getValue() | b.getValue()) - a.getSecAddr(), a.loc};
 }
 
-void ScriptParser::readDynamicList() {
+void ScriptParser::readDynamicList(SmallVectorImpl<SymbolVersion> &out) {
   SaveAndRestore saved(lexState, State::VersionNode);
   expect("{");
   SmallVector<SymbolVersion, 0> locals;
@@ -202,7 +202,7 @@ void ScriptParser::readDynamicList() {
   }
 
   for (SymbolVersion v : globals)
-    ctx.arg.dynamicList.push_back(v);
+    out.push_back(v);
 }
 
 void ScriptParser::readVersionScript() {
@@ -1944,8 +1944,13 @@ void elf::readVersionScript(Ctx &ctx, MemoryBufferRef mb) {
 }
 
 void elf::readDynamicList(Ctx &ctx, MemoryBufferRef mb) {
+  readDynamicList(ctx, mb, ctx.arg.dynamicList);
+}
+
+void elf::readDynamicList(Ctx &ctx, MemoryBufferRef mb,
+                          SmallVectorImpl<SymbolVersion> &out) {
   llvm::TimeTraceScope timeScope("Read dynamic list", mb.getBufferIdentifier());
-  ScriptParser(ctx, mb).readDynamicList();
+  ScriptParser(ctx, mb).readDynamicList(out);
 }
 
 void elf::readDefsym(Ctx &ctx, MemoryBufferRef mb) {

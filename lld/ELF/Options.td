@@ -260,6 +260,14 @@ defm export_dynamic_symbol_list : EEq<"export-dynamic-symbol-list",
    "Read a list of dynamic symbol patterns. Apply --export-dynamic-symbol on each pattern">,
     MetaVarName<"file">;
 
+defm export_dynamic_live_symbol : EEq<"export-dynamic-live-symbol",
+    "(executable) Put matched live defined symbols in the dynamic symbol table without marking them as GC roots">,
+    MetaVarName<"glob">;
+
+defm export_dynamic_live_symbol_list : EEq<"export-dynamic-live-symbol-list",
+    "Read a list of dynamic symbol patterns. Apply --export-dynamic-live-symbol on each pattern">,
+    MetaVarName<"file">;
+
 defm fatal_warnings: B<"fatal-warnings",
     "Treat warnings as errors",
     "Do not treat warnings as errors (default)">;
