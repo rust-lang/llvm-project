@@ -12540,7 +12540,26 @@ struct AAIndirectCallInfoCallSite : public AAIndirectCallInfo {
     if (AllCalleesKnown && AssumedCallees.size() == 1) {
       auto *NewCallee = AssumedCallees.front();
       if (isLegalToPromote(*CB, NewCallee)) {
-        promoteCall(*CB, NewCallee, nullptr);
+        // When promoteCall rebuilds the call site (e.g. dropping a trailing
+        // `nest` argument), clone first so the original CB stays alive until
+        // Attributor's post-manifest deletion.
+        if (!NewCallee->isVarArg() &&
+            CB->arg_size() == NewCallee->arg_size() + 1) {
+          auto *CBClone = cast<CallBase>(CB->clone());
+          CBClone->insertBefore(CB->getIterator());
+          CastInst *RetBC = nullptr;
+          CallBase &NewCall = promoteCall(*CBClone, NewCallee, &RetBC);
+          if (!CBIsVoid) {
+            Value &Replacement =
+                RetBC ? static_cast<Value &>(*RetBC)
+                      : static_cast<Value &>(NewCall);
+            A.changeAfterManifest(IRPosition::callsite_returned(*CB),
+                                  Replacement);
+          }
+          A.deleteAfterManifest(*CB);
+        } else {
+          promoteCall(*CB, NewCallee, nullptr);
+        }
         NumIndirectCallsPromoted++;
         return ChangeStatus::CHANGED;
       }

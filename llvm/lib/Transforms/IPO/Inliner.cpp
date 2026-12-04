@@ -428,8 +428,10 @@ PreservedAnalyses InlinerPass::run(LazyCallGraph::SCC &InitialC,
             // the post-inline cleanup and the next DevirtSCCRepeatedPass
             // iteration because the next iteration may not happen and we may
             // miss inlining it.
-            if (tryPromoteCall(*ICB))
+            if (CallBase *PromotedCB = tryPromoteCall(*ICB)) {
+              ICB = PromotedCB;
               NewCallee = ICB->getCalledFunction();
+            }
           }
           if (NewCallee) {
             if (!NewCallee->isDeclaration()) {

@@ -339,15 +339,21 @@ ImplicitNullChecks::areMemoryOpsAliased(const MachineInstr &MI,
     return PrevMI->mayStore() ? AR_WillAliasEverything : AR_MayAlias;
 
   for (MachineMemOperand *MMO1 : MI.memoperands()) {
-    // MMO1 should have a value due it comes from operation we'd like to use
-    // as implicit null check.
-    assert(MMO1->getValue() && "MMO1 should have a Value!");
+    if (const PseudoSourceValue *PSV1 = MMO1->getPseudoValue()) {
+      if (PSV1->mayAlias(MFI))
+        return MI.mayStore() ? AR_WillAliasEverything : AR_MayAlias;
+      continue;
+    }
+    if (!MMO1->getValue())
+      return MI.mayStore() ? AR_WillAliasEverything : AR_MayAlias;
     for (MachineMemOperand *MMO2 : PrevMI->memoperands()) {
       if (const PseudoSourceValue *PSV = MMO2->getPseudoValue()) {
         if (PSV->mayAlias(MFI))
           return AR_MayAlias;
         continue;
       }
+      if (!MMO2->getValue())
+        return PrevMI->mayStore() ? AR_WillAliasEverything : AR_MayAlias;
       if (!AA->isNoAlias(
               MemoryLocation::getAfter(MMO1->getValue(), MMO1->getAAInfo()),
               MemoryLocation::getAfter(MMO2->getValue(), MMO2->getAAInfo())))

@@ -385,7 +385,7 @@ static bool CC_X86_64_ROG_I128(unsigned &ValNo, MVT &ValVT, MVT &LocVT,
                                CCValAssign::LocInfo &LocInfo,
                                ISD::ArgFlagsTy &ArgFlags, CCState &State) {
   static const MCPhysReg Regs[] = {X86::RAX, X86::RCX, X86::RDX, X86::RSI,
-                                   X86::RDI, X86::R8, X86::R9, X86::R10};
+                                   X86::RDI, X86::R8, X86::R9};
   return CC_X86_64_I128_Generic(ValNo, ValVT, LocVT, LocInfo, ArgFlags, State, Regs);
 }
 

@@ -16,6 +16,7 @@
 #include "llvm/IR/Module.h"
 #include "llvm/IR/NoFolder.h"
 #include "llvm/IR/PassInstrumentation.h"
+#include "llvm/IR/Verifier.h"
 #include "llvm/ProfileData/PGOCtxProfReader.h"
 #include "llvm/ProfileData/PGOCtxProfWriter.h"
 #include "llvm/Support/SourceMgr.h"
@@ -594,4 +595,40 @@ Contexts:
                       Counters:        [ 104 ]
 )yaml";
   EXPECT_EQ(Expected, Str);
+}
+
+TEST(CallPromotionUtilsTest, TryPromoteCallTrailingNest) {
+  LLVMContext C;
+  std::unique_ptr<Module> M = parseIR(C,
+                                      R"IR(
+@closure = constant { ptr } { ptr @plain }
+
+define i64 @caller(i64 %x) {
+entry:
+  %slot = alloca ptr
+  store ptr @closure, ptr %slot
+  %ctx = load ptr, ptr %slot
+  %fp = load ptr, ptr %ctx
+  %rv = call i64 %fp(i64 %x, ptr nest %ctx)
+  ret i64 %rv
+}
+
+define i64 @plain(i64 %x) {
+entry:
+  %r = add i64 %x, 1
+  ret i64 %r
+}
+)IR");
+
+  auto *F = M->getFunction("caller");
+  ASSERT_TRUE(F);
+  auto *CI = dyn_cast<CallInst>(&*++F->front().rbegin());
+  ASSERT_TRUE(CI);
+  ASSERT_FALSE(CI->getCalledFunction());
+
+  CallBase *Promoted = tryPromoteCall(*CI);
+  ASSERT_NE(Promoted, nullptr);
+  EXPECT_EQ(Promoted->getCalledFunction(), M->getFunction("plain"));
+  EXPECT_EQ(Promoted->arg_size(), 1u);
+  EXPECT_FALSE(verifyModule(*M, &errs()));
 }

@@ -77,8 +77,8 @@ LLVM_ABI CallBase &promoteCallWithVTableCmp(CallBase &CB, Instruction *VPtr,
                                             ArrayRef<Constant *> AddressPoints,
                                             MDNode *BranchWeights);
 
-/// Try to promote (devirtualize) a virtual call on an Alloca. Return true on
-/// success.
+/// Try to promote (devirtualize) a virtual call on an Alloca. Return the
+/// promoted call on success, or nullptr otherwise.
 ///
 /// Look for a pattern like:
 ///
@@ -98,7 +98,7 @@ LLVM_ABI CallBase &promoteCallWithVTableCmp(CallBase &CB, Instruction *VPtr,
 ///     [i8* null, i8* bitcast ({ i8*, i8*, i8* }* @_ZTI4Impl to i8*),
 ///     i8* bitcast (void (%class.Impl*)* @_ZN4Impl3RunEv to i8*)] }
 ///
-LLVM_ABI bool tryPromoteCall(CallBase &CB);
+LLVM_ABI CallBase *tryPromoteCall(CallBase &CB);
 
 /// Predicate and clone the given call site.
 ///

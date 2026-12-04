@@ -3717,8 +3717,9 @@ void X86FrameLowering::adjustForROGPrologue(
   if (MF.getFunction().isVarArg())
     report_fatal_error("ROG prologue do not support vararg functions.");
 
-  if (HasNestArgument(&MF))
-    report_fatal_error("ROG prologue do not support nested functions.");
+  // ROG passes closure context via `nest` in R10. The ROG stack-check
+  // prologue only clobbers R11 (and XMM8 in large code model), and
+  // `rog_morestack_abi` (`CSR_ROG_ColdRegs`) preserves R10 across stack growth.
 
   MachineBasicBlock *entryMBB = &PrologueMBB;
   MachineFrameInfo &MFI = MF.getFrameInfo();

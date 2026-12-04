@@ -3088,10 +3088,10 @@ bool X86FastISel::fastLowerArguments() {
   if (Subtarget->useSoftFloat())
     return false;
 
-  // Only handle simple cases. i.e. Up to 8 i32/i64 scalar arguments.
+  // Only handle simple cases. i.e. Up to 6 (C) or 7 (ROG) i32/i64 scalar arguments.
   unsigned GPRCnt = 0;
   unsigned FPRCnt = 0;
-  unsigned MaxGPRCnt = CC == CallingConv::C ? 6 : 8;
+  unsigned MaxGPRCnt = CC == CallingConv::C ? 6 : 7;
   for (auto const &Arg : F->args()) {
     if (Arg.hasAttribute(Attribute::ByVal) ||
         Arg.hasAttribute(Attribute::InReg) ||
@@ -3139,11 +3139,11 @@ bool X86FastISel::fastLowerArguments() {
   };
   static const MCPhysReg GPR32ArgRegs_ROG[] = {
     X86::EAX, X86::ECX, X86::EDX, X86::ESI,
-    X86::EDI, X86::R8D, X86::R9D, X86::R10D
+    X86::EDI, X86::R8D, X86::R9D
   };
   static const MCPhysReg GPR64ArgRegs_ROG[] = {
     X86::RAX, X86::RCX, X86::RDX, X86::RSI,
-    X86::RDI, X86::R8, X86::R9, X86::R10
+    X86::RDI, X86::R8, X86::R9
   };
   static const MCPhysReg XMMArgRegs[] = {
     X86::XMM0, X86::XMM1, X86::XMM2, X86::XMM3,

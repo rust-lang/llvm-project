@@ -773,13 +773,16 @@ def CC_X86_64_ROG : CallingConv<[
   // Pointers are always passed in full 64-bit registers.
   CCIfPtr<CCCustom<"CC_X86_64_Pointer">>,
 
+  // The 'nest' (closure context) parameter, if any, is passed in R10.
+  CCIfNest<CCAssignToReg<[R10]>>,
+
   // i128 can be either passed in two i64 registers, or on the stack, but
   // not split across register and stack. Handle this with a custom function.
   CCIfType<[i64], CCIfConsecutiveRegs<CCCustom<"CC_X86_64_ROG_I128">>>,
 
-  // The first 8 integer arguments are passed in integer registers.
-  CCIfType<[i32], CCAssignToReg<[EAX, ECX, EDX, ESI, EDI, R8D, R9D, R10D]>>,
-  CCIfType<[i64], CCAssignToReg<[RAX, RCX, RDX, RSI, RDI, R8, R9, R10]>>,
+  // The first 7 integer arguments are passed in integer registers.
+  CCIfType<[i32], CCAssignToReg<[EAX, ECX, EDX, ESI, EDI, R8D, R9D]>>,
+  CCIfType<[i64], CCAssignToReg<[RAX, RCX, RDX, RSI, RDI, R8, R9]>>,
 
   // Boolean vectors of AVX-512 are passed in SIMD registers.
   // The call from AVX to AVX-512 function should work,

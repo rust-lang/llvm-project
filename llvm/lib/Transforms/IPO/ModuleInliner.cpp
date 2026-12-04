@@ -233,8 +233,10 @@ PreservedAnalyses ModuleInlinerPass::run(Module &M,
           // miss inlining it.
           // FIXME: enable for ctxprof.
           if (CtxProf.isInSpecializedModule())
-            if (tryPromoteCall(*ICB))
+            if (CallBase *PromotedCB = tryPromoteCall(*ICB)) {
+              ICB = PromotedCB;
               NewCallee = ICB->getCalledFunction();
+            }
         }
         if (NewCallee)
           if (!NewCallee->isDeclaration())
