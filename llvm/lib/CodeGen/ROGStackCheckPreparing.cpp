@@ -72,13 +72,17 @@ bool ROGStackCheckPreparing::runOnModule(Module &mod) {
             ConstantInt::get(i64, 0),
             kROGStackLimit,
             nullptr,
-            GlobalValue::LocalExecTLSModel
+            GlobalValue::InitialExecTLSModel
         );
     }
 
     /* verify the stack limit variable type */
     assert(var->getValueType() == i64 && "Invalid type for ROG stack limit");
     assert(var->getLinkage() == GlobalValue::LinkOnceODRLinkage && "ROG stack limit must be linkonce_odr");
-    assert(var->getThreadLocalMode() == GlobalValue::LocalExecTLSModel && "ROG stack limit must be thread_local(localexec)");
+    assert(
+        (var->getThreadLocalMode() == GlobalValue::InitialExecTLSModel ||
+         var->getThreadLocalMode() == GlobalValue::LocalExecTLSModel) &&
+        "ROG stack limit must be thread_local(initialexec/localexec)"
+    );
     return true;
 }

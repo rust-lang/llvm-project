@@ -1289,6 +1289,94 @@ void AArch64FrameLowering::adjustForROGPrologue(MachineFunction &MF, MachineBasi
   MF.push_back(allocMBB);
   MF.push_front(checkMBB);
 
+  switch (ST.getTargetTriple().getOS()) {
+    default: {
+      report_fatal_error("ROG Stack Growing not supported on this platform.");
+    }
+
+    /* Uses TLS register and linker-specified address for stack limit */
+    case Triple::Linux: {
+      int Size = MF.getTarget().Options.TLSSize;
+      Value *Sym = MF.getFunction().getParent()->getGlobalVariable(kROGStackLimit);
+      assert(Sym && "Missing \"rog_stack_limit\" symbol");
+      auto *GV = cast<GlobalValue>(Sym);
+      TLSModel::Model Model = MF.getTarget().getTLSModel(GV);
+
+      if (Model == TLSModel::InitialExec) {
+        // MRS  x16, TPIDR_EL0
+        // ADRP x17, :gottprel:<var>
+        // LDR  x17, [x17, :gottprel_lo12:<var>]
+        // ADD  x17, x16, x17
+        // LDR  x17, [x17, #0]
+        BuildMI(checkMBB, DL, TII->get(AArch64::MOVbaseTLS), AArch64::X16);
+        BuildMI(checkMBB, DL, TII->get(AArch64::ADRP), AArch64::X17)
+          .addGlobalAddress(GV, 0, AArch64II::MO_TLS | AArch64II::MO_PAGE);
+        BuildMI(checkMBB, DL, TII->get(AArch64::LDRXui), AArch64::X17)
+          .addReg(AArch64::X17, RegState::Kill)
+          .addGlobalAddress(GV, 0, AArch64II::MO_TLS | AArch64II::MO_PAGEOFF | AArch64II::MO_NC);
+        BuildMI(checkMBB, DL, TII->get(AArch64::ADDXrr), AArch64::X17)
+          .addReg(AArch64::X16, RegState::Kill)
+          .addReg(AArch64::X17, RegState::Kill);
+        BuildMI(checkMBB, DL, TII->get(AArch64::LDRXui), AArch64::X17)
+          .addReg(AArch64::X17, RegState::Kill)
+          .addImm(0);
+        break;
+      }
+
+      /* default to 24-bit TLS */
+      if (Size == 0) {
+        Size = 24;
+      }
+
+      switch (Size) {
+        default: {
+          llvm_unreachable("Unexpected TLS size");
+        }
+
+        // MRS  x17, TPIDR_EL0
+        // LDR  x17, [x17, :tprel_lo12:<var>]
+        case 12: {
+          BuildMI(checkMBB, DL, TII->get(AArch64::MOVbaseTLS), AArch64::X17);
+          BuildMI(checkMBB, DL, TII->get(AArch64::LDRXui), AArch64::X17)
+            .addReg(AArch64::X17, RegState::Kill)
+            .addGlobalAddress(GV, 0, AArch64II::MO_TLS | AArch64II::MO_PAGEOFF);
+          break;
+        }
+
+        // MRS  x17, TPIDR_EL0
+        // ADD  x17, x17, :tprel_hi12:<var>
+        // LDR  x17, [x17, :tprel_lo12_nc:<var>]
+        case 24: {
+          BuildMI(checkMBB, DL, TII->get(AArch64::MOVbaseTLS), AArch64::X17);
+          BuildMI(checkMBB, DL, TII->get(AArch64::ADDXri), AArch64::X17)
+            .addReg(AArch64::X17, RegState::Kill)
+            .addGlobalAddress(GV, 0, AArch64II::MO_TLS | AArch64II::MO_HI12)
+            .addImm(12);
+          BuildMI(checkMBB, DL, TII->get(AArch64::LDRXui), AArch64::X17)
+            .addReg(AArch64::X17, RegState::Kill)
+            .addGlobalAddress(GV, 0, AArch64II::MO_TLS | AArch64II::MO_PAGEOFF | AArch64II::MO_NC);
+          break;
+        }
+
+        /* ROG does not support larger TLS size */
+        case 32:
+        case 48: {
+          llvm_unreachable("Unsupported TLS size");
+        }
+      }
+      break;
+    }
+
+    /* Uses TPIDRRO_EL0 and hard-coded slot 6 for stack limit.
+    * See: https://github.com/golang/go/issues/23617 */
+    case Triple::Darwin:
+    case Triple::MacOSX: {
+      BuildMI(checkMBB, DL, TII->get(AArch64::MRS), AArch64::X17).addImm(AArch64SysReg::TPIDRRO_EL0);
+      BuildMI(checkMBB, DL, TII->get(AArch64::LDRXui), AArch64::X17).addUse(AArch64::X17, RegState::Kill).addImm(6);
+      break;
+    }
+  }
+
   // When the frame size is less than the red-zone we just compare the stack
   // boundary directly to the value of the stack pointer.
   if (StackSize >= kROGStackRedZoneSize) {
@@ -1317,71 +1405,6 @@ void AArch64FrameLowering::adjustForROGPrologue(MachineFunction &MF, MachineBasi
         .addUse(AArch64::SP)
         .addUse(AArch64::X16, RegState::Kill)
         .addImm(AArch64_AM::getArithExtendImm(AArch64_AM::UXTX, 0));
-    }
-  }
-
-  switch (ST.getTargetTriple().getOS()) {
-    default: {
-      report_fatal_error("ROG Stack Growing not supported on this platform.");
-    }
-
-    /* Uses TLS register and linker-specified address for stack limit */
-    case Triple::Linux: {
-      int Size = MF.getTarget().Options.TLSSize;
-      Value *Sym = MF.getFunction().getParent()->getGlobalVariable(kROGStackLimit);
-      assert(Sym && "Missing \"rog_stack_limit\" symbol");
-
-      /* default to 24-bit TLS */
-      if (Size == 0) {
-        Size = 24;
-      }
-
-      switch (Size) {
-        default: {
-          llvm_unreachable("Unexpected TLS size");
-        }
-
-        // MRS  x17, TPIDR_EL0
-        // LDR  x17, [x17, :tprel_lo12:<var>]
-        case 12: {
-          BuildMI(checkMBB, DL, TII->get(AArch64::MOVbaseTLS), AArch64::X17);
-          BuildMI(checkMBB, DL, TII->get(AArch64::LDRXui), AArch64::X17)
-            .addReg(AArch64::X17, RegState::Kill)
-            .addGlobalAddress(cast<GlobalValue>(Sym), 0, AArch64II::MO_TLS | AArch64II::MO_PAGEOFF);
-          break;
-        }
-
-        // MRS  x17, TPIDR_EL0
-        // ADD  x17, x17, :tprel_hi12:<var>
-        // LDR  x17, [x17, :tprel_lo12_nc:<var>]
-        case 24: {
-          BuildMI(checkMBB, DL, TII->get(AArch64::MOVbaseTLS), AArch64::X17);
-          BuildMI(checkMBB, DL, TII->get(AArch64::ADDXri), AArch64::X17)
-            .addReg(AArch64::X17, RegState::Kill)
-            .addGlobalAddress(cast<GlobalValue>(Sym), 0, AArch64II::MO_TLS | AArch64II::MO_HI12)
-            .addImm(12);
-          BuildMI(checkMBB, DL, TII->get(AArch64::LDRXui), AArch64::X17)
-            .addReg(AArch64::X17, RegState::Kill)
-            .addGlobalAddress(cast<GlobalValue>(Sym), 0, AArch64II::MO_TLS | AArch64II::MO_PAGEOFF | AArch64II::MO_NC);
-          break;
-        }
-
-        /* ROG does not support larger TLS size */
-        case 32:
-        case 48: {
-          llvm_unreachable("Unsupported TLS size");
-        }
-      }
-      break;
-    }
-
-    /* Uses TPIDRRO_EL0 and hard-coded slot 6 for stack limit.
-    * See: https://github.com/golang/go/issues/23617 */
-    case Triple::Darwin:
-    case Triple::MacOSX: {
-      BuildMI(checkMBB, DL, TII->get(AArch64::MRS), AArch64::X17).addImm(AArch64SysReg::TPIDRRO_EL0);
-      BuildMI(checkMBB, DL, TII->get(AArch64::LDRXui), AArch64::X17).addUse(AArch64::X17, RegState::Kill).addImm(6);
-      break;
     }
   }
 
