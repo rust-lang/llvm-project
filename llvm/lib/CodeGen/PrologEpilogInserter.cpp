@@ -235,6 +235,8 @@ bool PEIImpl::run(MachineFunction &MF) {
 
   // Stash away DBG_VALUEs that should not be moved by insertion of prolog code.
   SavedDbgValuesMap EntryDbgValues;
+  if (MF.getFrameInfo().isSplitFPPrologue())
+    stashEntryDbgValues(MF.front(), EntryDbgValues);
   for (MachineBasicBlock *SaveBlock : SaveBlocks)
     stashEntryDbgValues(*SaveBlock, EntryDbgValues);
 
@@ -422,19 +424,24 @@ void PEIImpl::calculateSaveRestoreBlocks(MachineFunction &MF) {
 
   // Use the points found by shrink-wrapping, if any.
   if (!MFI.getSavePoints().empty()) {
-    assert(MFI.getSavePoints().size() == 1 &&
-           "Multiple save points are not yet supported!");
-    const auto &SavePoint = *MFI.getSavePoints().begin();
-    SaveBlocks.push_back(SavePoint.first);
-    assert(MFI.getRestorePoints().size() == 1 &&
-           "Multiple restore points are not yet supported!");
-    const auto &RestorePoint = *MFI.getRestorePoints().begin();
-    MachineBasicBlock *RestoreBlock = RestorePoint.first;
-    // If RestoreBlock does not have any successor and is not a return block
-    // then the end point is unreachable and we do not need to insert any
-    // epilogue.
-    if (!RestoreBlock->succ_empty() || RestoreBlock->isReturnBlock())
-      RestoreBlocks.push_back(RestoreBlock);
+    for (const auto &SavePoint : MFI.getSavePoints())
+      SaveBlocks.push_back(SavePoint.first);
+    llvm::sort(SaveBlocks,
+               [](const MachineBasicBlock *A, const MachineBasicBlock *B) {
+                 return A->getNumber() < B->getNumber();
+               });
+    for (const auto &RestorePoint : MFI.getRestorePoints()) {
+      MachineBasicBlock *RestoreBlock = RestorePoint.first;
+      // If RestoreBlock does not have any successor and is not a return block
+      // then the end point is unreachable and we do not need to insert any
+      // epilogue.
+      if (!RestoreBlock->succ_empty() || RestoreBlock->isReturnBlock())
+        RestoreBlocks.push_back(RestoreBlock);
+    }
+    llvm::sort(RestoreBlocks,
+               [](const MachineBasicBlock *A, const MachineBasicBlock *B) {
+                 return A->getNumber() < B->getNumber();
+               });
     return;
   }
 
@@ -553,37 +560,33 @@ static void updateLiveness(MachineFunction &MF) {
   SmallVector<MachineBasicBlock *, 8> WorkList;
   MachineBasicBlock *Entry = &MF.front();
 
-  assert(MFI.getSavePoints().size() < 2 &&
-         "Multiple save points not yet supported!");
-  MachineBasicBlock *Save = MFI.getSavePoints().empty()
-                                ? nullptr
-                                : (*MFI.getSavePoints().begin()).first;
+  SmallPtrSet<const MachineBasicBlock *, 8> SaveSet;
+  SmallPtrSet<const MachineBasicBlock *, 8> RestoreSet;
+  if (MFI.getSavePoints().empty()) {
+    SaveSet.insert(Entry);
+  } else {
+    for (const auto &SavePoint : MFI.getSavePoints())
+      SaveSet.insert(SavePoint.first);
+    for (const auto &RestorePoint : MFI.getRestorePoints())
+      RestoreSet.insert(RestorePoint.first);
+  }
 
-  if (!Save)
-    Save = Entry;
-
-  if (Entry != Save) {
+  if (!SaveSet.count(Entry)) {
     WorkList.push_back(Entry);
     Visited.insert(Entry);
   }
-  Visited.insert(Save);
+  for (const MachineBasicBlock *Save : SaveSet)
+    Visited.insert(const_cast<MachineBasicBlock *>(Save));
 
-  assert(MFI.getRestorePoints().size() < 2 &&
-         "Multiple restore points not yet supported!");
-  MachineBasicBlock *Restore = MFI.getRestorePoints().empty()
-                                   ? nullptr
-                                   : (*MFI.getRestorePoints().begin()).first;
-  if (Restore)
-    // By construction Restore cannot be visited, otherwise it
-    // means there exists a path to Restore that does not go
-    // through Save.
-    WorkList.push_back(Restore);
+  for (const MachineBasicBlock *Restore : RestoreSet)
+    // By construction, blocks after Restore are outside any save/restore
+    // region.
+    WorkList.push_back(const_cast<MachineBasicBlock *>(Restore));
 
   while (!WorkList.empty()) {
     const MachineBasicBlock *CurBB = WorkList.pop_back_val();
-    // By construction, the region that is after the save point is
-    // dominated by the Save and post-dominated by the Restore.
-    if (CurBB == Save && Save != Restore)
+    // Do not walk into a save/restore region unless CurBB also restores.
+    if (SaveSet.count(CurBB) && !RestoreSet.count(CurBB))
       continue;
     // Enqueue all the successors not already visited.
     // Those are by construction either before Save or after Restore.
@@ -1171,13 +1174,25 @@ void PEIImpl::calculateFrameObjectOffsets(MachineFunction &MF) {
 void PEIImpl::insertPrologEpilogCode(MachineFunction &MF) {
   const TargetFrameLowering &TFI = *MF.getSubtarget().getFrameLowering();
 
-  // Add prologue to the function...
-  for (MachineBasicBlock *SaveBlock : SaveBlocks)
-    TFI.emitPrologue(MF, *SaveBlock);
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  if (MFI.isSplitFPPrologue()) {
+    TFI.emitFPOnlyPrologue(MF, MF.front());
+    for (MachineBasicBlock *SaveBlock : SaveBlocks)
+      TFI.emitSplitBodyPrologue(MF, *SaveBlock);
+    for (MachineBasicBlock *RestoreBlock : RestoreBlocks)
+      TFI.emitSplitBodyEpilogue(MF, *RestoreBlock);
+    for (MachineBasicBlock &MBB : MF)
+      if (MBB.isReturnBlock())
+        TFI.emitFPOnlyEpilogue(MF, MBB);
+  } else {
+    // Add prologue to the function...
+    for (MachineBasicBlock *SaveBlock : SaveBlocks)
+      TFI.emitPrologue(MF, *SaveBlock);
 
-  // Add epilogue to restore the callee-save registers in each exiting block.
-  for (MachineBasicBlock *RestoreBlock : RestoreBlocks)
-    TFI.emitEpilogue(MF, *RestoreBlock);
+    // Add epilogue to restore the callee-save registers in each exiting block.
+    for (MachineBasicBlock *RestoreBlock : RestoreBlocks)
+      TFI.emitEpilogue(MF, *RestoreBlock);
+  }
 
   // Zero call used registers before restoring callee-saved registers.
   insertZeroCallUsedRegs(MF);

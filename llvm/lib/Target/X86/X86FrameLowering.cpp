@@ -1783,7 +1783,8 @@ void X86FrameLowering::emitPrologue(MachineFunction &MF,
   // pointer, calls, or dynamic alloca then we do not need to adjust the
   // stack pointer (we fit in the Red Zone). We also check that we don't
   // push and pop from the stack.
-  if (has128ByteRedZone(MF) && !TRI->hasStackRealignment(MF) &&
+  if (!X86FI->getUsesRedZone() && has128ByteRedZone(MF) &&
+      !TRI->hasStackRealignment(MF) &&
       !MFI.hasVarSizedObjects() &&             // No dynamic alloca.
       !MFI.adjustsStack() &&                   // No calls.
       !EmitStackProbeCall &&                   // No stack probes.
@@ -4312,6 +4313,219 @@ bool X86FrameLowering::enableShrinkWrapping(const MachineFunction &MF) const {
          // - adjustForHiPEPrologue
          MF.getFunction().getCallingConv() != CallingConv::HiPE &&
          !MF.shouldSplitStack();
+}
+
+bool X86FrameLowering::supportsMultiPointShrinkWrapping(
+    const MachineFunction &MF) const {
+  if (!enableShrinkWrapping(MF))
+    return false;
+  // Win64/Windows SEH and Mach-O CompactUnwind require a single prologue
+  // per function; restrict multi-point shrink-wrapping to DWARF/ELF targets.
+  const Triple &TT = MF.getTarget().getTargetTriple();
+  if (STI.isTargetWin64() || STI.isOSWindows() || TT.isOSDarwin() ||
+      TT.isUEFI())
+    return false;
+  if (MF.getContext().getObjectFileInfo()->getCompactUnwindSection() != nullptr)
+    return false;
+  return true;
+}
+
+bool X86FrameLowering::supportsSplitFPPrologue(const MachineFunction &MF) const {
+  if (!supportsMultiPointShrinkWrapping(MF))
+    return false;
+  if (!Is64Bit || !Uses64BitFramePtr || STI.isTarget64BitILP32())
+    return false;
+  if (!hasFP(MF) || TRI->hasStackRealignment(MF) || TRI->hasBasePointer(MF))
+    return false;
+
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  const X86MachineFunctionInfo *X86FI = MF.getInfo<X86MachineFunctionInfo>();
+  const Function &Fn = MF.getFunction();
+  const X86TargetLowering &TLI = *STI.getTargetLowering();
+
+  if (MFI.hasVarSizedObjects() || MFI.hasTailCall() ||
+      MFI.hasOpaqueSPAdjustment() || MFI.hasCopyImplyingStackAdjustment() ||
+      MF.shouldSplitStack() || MF.hasEHFunclets() || MF.callsEHReturn() ||
+      MF.callsUnwindInit())
+    return false;
+  if (Fn.hasFnAttribute(Attribute::Naked) ||
+      Fn.hasFnAttribute("zero-call-used-regs") ||
+      TLI.hasStackProbeSymbol(MF))
+    return false;
+  if (Fn.getCallingConv() == CallingConv::X86_INTR ||
+      Fn.getCallingConv() == CallingConv::HiPE)
+    return false;
+  if (X86FI->getRestoreBasePointer() || X86FI->hasSwiftAsyncContext() ||
+      X86FI->getUsesRedZone() || X86FI->getStackPtrSaveMI() ||
+      X86FI->getTCReturnAddrDelta() != 0 || X86FI->hasPreallocatedCall() ||
+      X86FI->getAMXProgModel() == AMXProgModelEnum::ManagedRA)
+    return false;
+  // Avoid interacting with leaf red-zone stack-size subtraction.
+  if (has128ByteRedZone(MF) && !MFI.adjustsStack())
+    return false;
+
+  return true;
+}
+
+void X86FrameLowering::emitFPOnlyPrologue(MachineFunction &MF,
+                                          MachineBasicBlock &MBB) const {
+  assert(Is64Bit && Uses64BitFramePtr && hasFP(MF));
+  MachineFrameInfo &MFI = MF.getFrameInfo();
+  MachineBasicBlock::iterator MBBI = MBB.begin();
+  DebugLoc DL;
+  bool NeedsDwarfCFI = needsDwarfCFI(MF);
+
+  // Push RBP.
+  BuildMI(MBB, MBBI, DL, TII.get(getPUSHOpcode(STI)))
+      .addReg(X86::RBP)
+      .setMIFlag(MachineInstr::FrameSetup);
+
+  if (NeedsDwarfCFI) {
+    BuildCFI(MBB, MBBI, DL,
+             MCCFIInstruction::cfiDefCfaOffset(nullptr, 2 * SlotSize),
+             MachineInstr::FrameSetup);
+    unsigned DwarfFramePtr = TRI->getDwarfRegNum(X86::RBP, true);
+    BuildCFI(MBB, MBBI, DL,
+             MCCFIInstruction::createOffset(nullptr, DwarfFramePtr,
+                                            -2 * (int)SlotSize),
+             MachineInstr::FrameSetup);
+  }
+
+  // movq %rsp, %rbp
+  BuildMI(MBB, MBBI, DL, TII.get(X86::MOV64rr), X86::RBP)
+      .addReg(X86::RSP)
+      .setMIFlag(MachineInstr::FrameSetup);
+
+  if (NeedsDwarfCFI) {
+    unsigned DwarfFramePtr = TRI->getDwarfRegNum(X86::RBP, true);
+    BuildCFI(MBB, MBBI, DL,
+             MCCFIInstruction::createDefCfaRegister(nullptr, DwarfFramePtr),
+             MachineInstr::FrameSetup);
+  }
+
+  MFI.setOffsetAdjustment(-MFI.getStackSize());
+}
+
+void X86FrameLowering::emitFPOnlyEpilogue(MachineFunction &MF,
+                                          MachineBasicBlock &MBB) const {
+  assert(Is64Bit && Uses64BitFramePtr && hasFP(MF));
+  MachineBasicBlock::iterator MBBI = MBB.getFirstTerminator();
+  DebugLoc DL = MBB.findDebugLoc(MBBI);
+  bool NeedsDwarfCFI = (!MF.getTarget().getTargetTriple().isOSDarwin() &&
+                        !MF.getTarget().getTargetTriple().isOSWindows() &&
+                        !MF.getTarget().getTargetTriple().isUEFI()) &&
+                       MF.needsFrameMoves();
+
+  // Pop RBP right before the return terminator.
+  BuildMI(MBB, MBBI, DL, TII.get(getPOPOpcode(STI)), X86::RBP)
+      .setMIFlag(MachineInstr::FrameDestroy);
+
+  if (NeedsDwarfCFI) {
+    unsigned DwarfStackPtr = TRI->getDwarfRegNum(X86::RSP, true);
+    BuildCFI(MBB, MBBI, DL,
+             MCCFIInstruction::cfiDefCfa(nullptr, DwarfStackPtr, SlotSize),
+             MachineInstr::FrameDestroy);
+  }
+}
+
+void X86FrameLowering::emitSplitBodyPrologue(MachineFunction &MF,
+                                             MachineBasicBlock &MBB) const {
+  assert(Is64Bit && Uses64BitFramePtr && hasFP(MF));
+  MachineFrameInfo &MFI = MF.getFrameInfo();
+  const X86MachineFunctionInfo *X86FI = MF.getInfo<X86MachineFunctionInfo>();
+  bool NeedsDwarfCFI = needsDwarfCFI(MF);
+  DebugLoc DL;
+
+  uint64_t StackSize = MFI.getStackSize();
+  uint64_t CSSize = X86FI->getCalleeSavedFrameSize();
+  uint64_t FrameSize = StackSize >= SlotSize ? StackSize - SlotSize : 0;
+  uint64_t NumBytes = FrameSize >= CSSize ? FrameSize - CSSize : 0;
+
+  // Skip the CSR push instructions already inserted at the start of MBB by
+  // spillCalleeSavedRegisters.
+  MachineBasicBlock::iterator MBBI = MBB.begin();
+  auto IsCSPush = [&](const MachineBasicBlock::iterator &I) {
+    if (I == MBB.end() || !I->getFlag(MachineInstr::FrameSetup))
+      return false;
+    unsigned Opc = I->getOpcode();
+    return Opc == X86::PUSH32r || Opc == X86::PUSH64r || Opc == X86::PUSHP64r ||
+           Opc == X86::PUSH2 || Opc == X86::PUSH2P;
+  };
+  while (IsCSPush(MBBI))
+    ++MBBI;
+
+  // Allocate the remaining local stack frame before any XMM CSR spills.
+  // Use emitSPUpdate so inline stack probing ("probe-stack"="inline-asm"),
+  // EFLAGS preservation, and large (>2GiB) frames are handled identically to
+  // emitPrologue.
+  if (NumBytes)
+    emitSPUpdate(MBB, MBBI, DL, -(int64_t)NumBytes, /*InEpilogue=*/false);
+
+  // Advance past any XMM CSR spills (also flagged FrameSetup) before emitting
+  // CFI rules for saved CSRs.
+  while (MBBI != MBB.end() && MBBI->getFlag(MachineInstr::FrameSetup))
+    ++MBBI;
+
+  if (NeedsDwarfCFI && !MFI.getCalleeSavedInfo().empty())
+    emitCalleeSavedFrameMoves(MBB, MBBI, DL, /*IsPrologue=*/true);
+}
+
+void X86FrameLowering::emitSplitBodyEpilogue(MachineFunction &MF,
+                                             MachineBasicBlock &MBB) const {
+  assert(Is64Bit && Uses64BitFramePtr && hasFP(MF));
+  MachineFrameInfo &MFI = MF.getFrameInfo();
+  const X86MachineFunctionInfo *X86FI = MF.getInfo<X86MachineFunctionInfo>();
+  bool NeedsDwarfCFI = (!MF.getTarget().getTargetTriple().isOSDarwin() &&
+                        !MF.getTarget().getTargetTriple().isOSWindows() &&
+                        !MF.getTarget().getTargetTriple().isUEFI()) &&
+                       MF.needsFrameMoves();
+
+  uint64_t StackSize = MFI.getStackSize();
+  uint64_t CSSize = X86FI->getCalleeSavedFrameSize();
+  uint64_t FrameSize = StackSize >= SlotSize ? StackSize - SlotSize : 0;
+  uint64_t NumBytes = FrameSize >= CSSize ? FrameSize - CSSize : 0;
+
+  MachineBasicBlock::iterator TermIt = MBB.getFirstTerminator();
+  DebugLoc DL = MBB.findDebugLoc(TermIt);
+
+  // Locate the first GPR CSR pop inserted by restoreCalleeSavedRegisters.
+  auto IsCSPop = [&](const MachineInstr &MI) {
+    if (!MI.getFlag(MachineInstr::FrameDestroy))
+      return false;
+    unsigned Opc = MI.getOpcode();
+    return Opc == X86::POP32r || Opc == X86::POP64r || Opc == X86::POPP64r ||
+           Opc == X86::POP2 || Opc == X86::POP2P;
+  };
+  MachineBasicBlock::iterator FirstCSPop = TermIt;
+  MachineBasicBlock::iterator ScanIt = TermIt;
+  while (ScanIt != MBB.begin()) {
+    MachineBasicBlock::iterator PI = std::prev(ScanIt);
+    if (PI->isDebugInstr()) {
+      ScanIt = PI;
+      continue;
+    }
+    if (!IsCSPop(*PI))
+      break;
+    FirstCSPop = PI;
+    ScanIt = PI;
+  }
+
+  // Restore RSP to point at the saved CSRs (or RBP if no CSRs were pushed).
+  // Using LEA/MOV from RBP never clobbers EFLAGS.
+  if (NumBytes) {
+    if (CSSize) {
+      addRegOffset(BuildMI(MBB, FirstCSPop, DL, TII.get(X86::LEA64r), X86::RSP),
+                   X86::RBP, false, -(int64_t)CSSize)
+          .setMIFlag(MachineInstr::FrameDestroy);
+    } else {
+      BuildMI(MBB, FirstCSPop, DL, TII.get(X86::MOV64rr), X86::RSP)
+          .addReg(X86::RBP)
+          .setMIFlag(MachineInstr::FrameDestroy);
+    }
+  }
+
+  if (NeedsDwarfCFI && !MFI.getCalleeSavedInfo().empty())
+    emitCalleeSavedFrameMoves(MBB, TermIt, DL, /*IsPrologue=*/false);
 }
 
 MachineBasicBlock::iterator X86FrameLowering::restoreWin32EHStackPointers(

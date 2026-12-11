@@ -194,6 +194,36 @@ public:
     return false;
   }
 
+  /// Returns true if the target supports multi-point shrink-wrapping (multiple
+  /// save/restore points and noreturn cold save points) for \p MF.
+  virtual bool
+  supportsMultiPointShrinkWrapping(const MachineFunction &MF) const {
+    return false;
+  }
+
+  /// Returns true if the target supports splitting the prologue/epilogue into
+  /// a minimal FP-only prologue/epilogue at entry/returns and deferred CSR +
+  /// local stack frame setup/teardown at MFI's SavePoints/RestorePoints.
+  virtual bool supportsSplitFPPrologue(const MachineFunction &MF) const {
+    return false;
+  }
+  virtual void emitFPOnlyPrologue(MachineFunction &MF,
+                                  MachineBasicBlock &MBB) const {
+    llvm_unreachable("emitFPOnlyPrologue not supported by target");
+  }
+  virtual void emitFPOnlyEpilogue(MachineFunction &MF,
+                                  MachineBasicBlock &MBB) const {
+    llvm_unreachable("emitFPOnlyEpilogue not supported by target");
+  }
+  virtual void emitSplitBodyPrologue(MachineFunction &MF,
+                                     MachineBasicBlock &MBB) const {
+    llvm_unreachable("emitSplitBodyPrologue not supported by target");
+  }
+  virtual void emitSplitBodyEpilogue(MachineFunction &MF,
+                                     MachineBasicBlock &MBB) const {
+    llvm_unreachable("emitSplitBodyEpilogue not supported by target");
+  }
+
   /// Returns true if the stack slot holes in the fixed and callee-save stack
   /// area should be used when allocating other stack locations to reduce stack
   /// size.

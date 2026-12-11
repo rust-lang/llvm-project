@@ -263,6 +263,9 @@ private:
   /// class.
   SmallVector<GlobalSplitCandidate, 32> GlobalCand;
 
+  /// Cached result of whether MF has a shrink-wrap-eligible fast path.
+  std::optional<bool> HasShrinkWrapFastPath;
+
   enum : unsigned { NoCand = ~0u };
 
   /// Candidate map. Each edge bundle is assigned to a GlobalCand entry, or to
@@ -319,7 +322,8 @@ private:
   BlockFrequency calcGlobalSplitCost(GlobalSplitCandidate &,
                                      const AllocationOrder &Order);
   bool calcCompactRegion(GlobalSplitCandidate &);
-  void splitAroundRegion(LiveRangeEdit &, ArrayRef<unsigned>);
+  void splitAroundRegion(LiveRangeEdit &, ArrayRef<unsigned>,
+                         bool SkipIsolateComplement = false);
   void calcGapWeights(MCRegister, SmallVectorImpl<float> &);
   void evictInterference(const LiveInterval &, MCRegister,
                          SmallVectorImpl<Register> &);
@@ -348,12 +352,21 @@ private:
                                     unsigned &NumCands, bool IgnoreCSR);
   /// Perform region splitting.
   MCRegister doRegionSplit(const LiveInterval &VirtReg, unsigned BestCand,
-                           bool HasCompact,
-                           SmallVectorImpl<Register> &NewVRegs);
+                           bool HasCompact, SmallVectorImpl<Register> &NewVRegs,
+                           bool SkipIsolateComplement = false);
   /// Try to split VirtReg around physical Hint register.
   bool trySplitAroundHintReg(MCRegister Hint, const LiveInterval &VirtReg,
                              SmallVectorImpl<Register> &NewVRegs,
                              AllocationOrder &Order);
+  /// Pre-split a live range assigned to a CSR around a caller-saved register on
+  /// entry/fast paths to enable shrink-wrapping. If a caller-saved register can
+  /// be assigned directly without splitting, sets \p OutDirectReg and returns
+  /// true.
+  bool hasShrinkWrapFastPath();
+  bool trySplitCSRForShrinkWrap(const LiveInterval &VirtReg,
+                                AllocationOrder &Order, MCRegister CSRPhysReg,
+                                SmallVectorImpl<Register> &NewVRegs,
+                                MCRegister &OutDirectReg);
   /// Check other options before using a callee-saved register for the first
   /// time.
   MCRegister tryAssignCSRFirstTime(const LiveInterval &VirtReg,

@@ -75,8 +75,10 @@
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/Instructions.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/MC/MCAsmInfo.h"
+#include "llvm/MC/MCObjectFileInfo.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
@@ -101,6 +103,17 @@ EnableShrinkWrapOpt("enable-shrink-wrap", cl::Hidden,
 static cl::opt<bool> EnablePostShrinkWrapOpt(
     "enable-shrink-wrap-region-split", cl::init(true), cl::Hidden,
     cl::desc("enable splitting of the restore block if possible"));
+static cl::opt<bool> EnableMultiPointShrinkWrapOpt(
+    "enable-shrink-wrap-multi-point", cl::init(true), cl::Hidden,
+    cl::desc("enable shrink-wrapping with noreturn and multiple save/restore "
+             "points"));
+static cl::opt<bool> EnableSplitFPShrinkWrapOpt(
+    "enable-shrink-wrap-split-fp", cl::init(true), cl::Hidden,
+    cl::desc("enable splitting FP-only prologue/epilogue from deferred CSR "
+             "and local-frame shrink-wrapping"));
+static cl::opt<unsigned> MaxExtraShrinkWrapSaves(
+    "shrink-wrap-max-extra-saves", cl::init(8), cl::Hidden,
+    cl::desc("maximum number of save points for multi-point shrink-wrapping"));
 
 namespace {
 
@@ -174,6 +187,12 @@ class ShrinkWrapImpl {
   bool useOrDefCSROrFI(const MachineInstr &MI, RegScavenger *RS,
                        bool StackAddressUsed) const;
 
+  /// Check if \p MI requires the deferred body prologue (non-FP CSRs,
+  /// non-fixed local stack objects, or non-zero outgoing call frame), assuming
+  /// a minimal FP-only prologue is already active from Entry.
+  bool useOrDefSplitBody(const MachineInstr &MI, RegScavenger *RS,
+                         bool StackAddressUsed) const;
+
   const SetOfRegs &getCurrentCSRs(RegScavenger *RS) const {
     if (CurrentCSRs.empty()) {
       BitVector SavedRegs;
@@ -206,6 +225,17 @@ class ShrinkWrapImpl {
   /// save point further. \return True if restore point is split.
   bool postShrinkWrapping(bool HasCandidate, MachineFunction &MF,
                           RegScavenger *RS);
+
+  /// Fallback shrink-wrapping pass supporting noreturn blocks (such as cold
+  /// panic/bounds-check blocks), multiple save/restore points, and (when
+  /// \p SplitFPMode is true) splitting minimal FP-only entry/return setup from
+  /// deferred CSR saves/restores and local stack allocation.
+  bool performMultiPointShrinkWrapping(
+      MachineFunction &MF,
+      const ReversePostOrderTraversal<MachineBasicBlock *> &RPOT,
+      RegScavenger *RS, SaveRestorePoints &OutSavePoints,
+      SaveRestorePoints &OutRestorePoints, bool &Changed,
+      bool SplitFPMode = false);
 
   /// This function analyzes if the restore point can split to create a new
   /// restore point. This function collects
@@ -299,32 +329,29 @@ INITIALIZE_PASS_DEPENDENCY(MachineOptimizationRemarkEmitterPass)
 INITIALIZE_PASS_END(ShrinkWrapLegacy, DEBUG_TYPE, "Shrink Wrap Pass", false,
                     false)
 
+static bool isKnownNonStackPtr(MachineMemOperand *Op) {
+  if (Op->getValue()) {
+    const Value *UO = getUnderlyingObject(Op->getValue());
+    while (auto *EV = dyn_cast_or_null<ExtractValueInst>(UO))
+      UO = getUnderlyingObject(EV->getAggregateOperand());
+    if (!UO)
+      return false;
+    if (auto *Arg = dyn_cast<Argument>(UO))
+      return !Arg->hasPassPointeeByValueCopyAttr();
+    return isa<GlobalValue>(UO);
+  }
+  if (const PseudoSourceValue *PSV = Op->getPseudoValue())
+    return PSV->isJumpTable() || PSV->isConstantPool();
+  return false;
+}
+
 bool ShrinkWrapImpl::useOrDefCSROrFI(const MachineInstr &MI, RegScavenger *RS,
                                      bool StackAddressUsed) const {
-  /// Check if \p Op is known to access an address not on the function's stack .
-  /// At the moment, accesses where the underlying object is a global, function
-  /// argument, or jump table are considered non-stack accesses. Note that the
-  /// caller's stack may get accessed when passing an argument via the stack,
-  /// but not the stack of the current function.
-  ///
-  auto IsKnownNonStackPtr = [](MachineMemOperand *Op) {
-    if (Op->getValue()) {
-      const Value *UO = getUnderlyingObject(Op->getValue());
-      if (!UO)
-        return false;
-      if (auto *Arg = dyn_cast<Argument>(UO))
-        return !Arg->hasPassPointeeByValueCopyAttr();
-      return isa<GlobalValue>(UO);
-    }
-    if (const PseudoSourceValue *PSV = Op->getPseudoValue())
-      return PSV->isJumpTable() || PSV->isConstantPool();
-    return false;
-  };
   // Load/store operations may access the stack indirectly when we previously
   // computed an address to a stack location.
   if (StackAddressUsed && MI.mayLoadOrStore() &&
       (MI.isCall() || MI.hasUnmodeledSideEffects() || MI.memoperands_empty() ||
-       !all_of(MI.memoperands(), IsKnownNonStackPtr)))
+       !all_of(MI.memoperands(), isKnownNonStackPtr)))
     return true;
 
   if (MI.getOpcode() == FrameSetupOpcode ||
@@ -380,7 +407,65 @@ bool ShrinkWrapImpl::useOrDefCSROrFI(const MachineInstr &MI, RegScavenger *RS,
   return false;
 }
 
-/// Helper function to find the immediate (post) dominator.
+bool ShrinkWrapImpl::useOrDefSplitBody(const MachineInstr &MI, RegScavenger *RS,
+                                       bool StackAddressUsed) const {
+  if (StackAddressUsed && MI.mayLoadOrStore() &&
+      (MI.isCall() || MI.hasUnmodeledSideEffects() || MI.memoperands_empty() ||
+       !all_of(MI.memoperands(), isKnownNonStackPtr)))
+    return true;
+
+  if (MI.getOpcode() == TargetOpcode::STATEPOINT ||
+      MI.getOpcode() == TargetOpcode::PATCHPOINT ||
+      MI.getOpcode() == TargetOpcode::STACKMAP)
+    return true;
+
+  // Call-frame setup/destroy with 0 stack-arg bytes only needs 16-byte SP
+  // alignment (already satisfied after the FP-only prologue `push %rbp`).
+  if (MI.getOpcode() == FrameSetupOpcode ||
+      MI.getOpcode() == FrameDestroyOpcode) {
+    for (unsigned I = 0, E = MI.getNumOperands(); I < E && I < 3; ++I) {
+      if (MI.getOperand(I).isImm() && MI.getOperand(I).getImm() != 0)
+        return true;
+    }
+    return false;
+  }
+
+  const MachineFunction *MF = MI.getParent()->getParent();
+  const MachineFrameInfo &MFI = MF->getFrameInfo();
+  const TargetRegisterInfo *TRI = MF->getSubtarget().getRegisterInfo();
+  Register FrameReg = TRI->getFrameRegister(*MF);
+
+  for (const MachineOperand &MO : MI.operands()) {
+    bool UseOrDefCSR = false;
+    if (MO.isReg()) {
+      if (!MO.isDef() && !MO.readsReg())
+        continue;
+      Register PhysReg = MO.getReg();
+      if (!PhysReg)
+        continue;
+      assert(PhysReg.isPhysical() && "Unallocated register?!");
+      if (PhysReg == FrameReg)
+        continue;
+      UseOrDefCSR = (!MI.isCall() && PhysReg == SP) ||
+                    RCI.getLastCalleeSavedAlias(PhysReg) ||
+                    (!MI.isReturn() &&
+                     TRI->isNonallocatableRegisterCalleeSave(PhysReg)) ||
+                    TRI->isVirtualFrameRegister(PhysReg);
+    } else if (MO.isRegMask()) {
+      for (unsigned Reg : getCurrentCSRs(RS)) {
+        if (MO.clobbersPhysReg(Reg)) {
+          UseOrDefCSR = true;
+          break;
+        }
+      }
+    }
+    bool IsLocalFI = MO.isFI() && !MI.isDebugValue() &&
+                     !MFI.isFixedObjectIndex(MO.getIndex());
+    if (UseOrDefCSR || IsLocalFI)
+      return true;
+  }
+  return false;
+}
 template <typename ListOfBBs, typename DominanceAnalysis>
 static MachineBasicBlock *FindIDom(MachineBasicBlock &Block, ListOfBBs BBs,
                                    DominanceAnalysis &Dom, bool Strict = true) {
@@ -940,6 +1025,542 @@ bool ShrinkWrapImpl::performShrinkWrapping(
   return true;
 }
 
+bool ShrinkWrapImpl::performMultiPointShrinkWrapping(
+    MachineFunction &MF,
+    const ReversePostOrderTraversal<MachineBasicBlock *> &RPOT,
+    RegScavenger *RS, SaveRestorePoints &OutSavePoints,
+    SaveRestorePoints &OutRestorePoints, bool &Changed, bool SplitFPMode) {
+  const TargetFrameLowering *TFI = MF.getSubtarget().getFrameLowering();
+  if (SplitFPMode) {
+    if (!EnableSplitFPShrinkWrapOpt || !TFI->supportsSplitFPPrologue(MF))
+      return false;
+    const MachineFrameInfo &MFI = MF.getFrameInfo();
+    const TargetRegisterInfo *TRI = MF.getSubtarget().getRegisterInfo();
+    Register FrameReg = TRI->getFrameRegister(MF);
+    bool HasNonFPCSR = llvm::any_of(getCurrentCSRs(RS), [&](unsigned Reg) {
+      return !TRI->regsOverlap(Reg, FrameReg);
+    });
+    // Only split FP from body prologue if there are actually non-FP CSRs,
+    // local stack objects, or outgoing call-frame bytes to defer.
+    bool HasDeferredWork = HasNonFPCSR || MFI.getObjectIndexEnd() > 0 ||
+                           (MFI.adjustsStack() && MFI.getMaxCallFrameSize() > 0);
+    if (!HasDeferredWork)
+      return false;
+  } else if (!EnableMultiPointShrinkWrapOpt ||
+             !TFI->supportsMultiPointShrinkWrapping(MF)) {
+    return false;
+  }
+
+  auto IsDirtyMI = [&](const MachineInstr &MI, bool StackAddressUsed) {
+    return SplitFPMode ? useOrDefSplitBody(MI, RS, StackAddressUsed)
+                       : useOrDefCSROrFI(MI, RS, StackAddressUsed);
+  };
+
+  if (MF.getFunction().getCallingConv() == CallingConv::X86_INTR ||
+      MF.hasEHFunclets())
+    return false;
+
+  bool HasEHPad = false;
+  for (const MachineBasicBlock &MBB : MF) {
+    if (MBB.isEHFuncletEntry() || MBB.isInlineAsmBrIndirectTarget())
+      return false;
+    if (MBB.isEHPad())
+      HasEHPad = true;
+  }
+  if (HasEHPad &&
+      MF.getContext().getObjectFileInfo()->getCompactUnwindSection() != nullptr)
+    return false;
+
+  // Compute exact forward reachability of stack-address / FI / SP / CSR / call
+  // definitions so clean fast-path loops (which have unvisited backedges in a
+  // single RPOT pass) are not falsely marked as using stack addresses.
+  BitVector StackAddrOut(MF.getNumBlockIDs(), false);
+  SmallVector<const MachineBasicBlock *, 16> StackAddrWL;
+  DenseSet<const MachineBasicBlock *> DirtyBBs;
+
+  for (MachineBasicBlock *MBB : RPOT) {
+    bool LocalDirty = MBB->isEHPad();
+    if (!LocalDirty) {
+      for (const MachineInstr &MI : *MBB) {
+        if (IsDirtyMI(MI, /*StackAddressUsed=*/false)) {
+          LocalDirty = true;
+          break;
+        }
+        // Conservatively treat inline asm (and calls in full mode) as
+        // potentially computing or exposing stack addresses.
+        if (MI.isInlineAsm() || (!SplitFPMode && MI.isCall())) {
+          StackAddrOut.set(MBB->getNumber());
+          StackAddrWL.push_back(MBB);
+        }
+      }
+    }
+    if (LocalDirty) {
+      DirtyBBs.insert(MBB);
+      if (!StackAddrOut.test(MBB->getNumber())) {
+        StackAddrOut.set(MBB->getNumber());
+        StackAddrWL.push_back(MBB);
+      }
+    }
+  }
+  while (!StackAddrWL.empty()) {
+    const MachineBasicBlock *Cur = StackAddrWL.pop_back_val();
+    for (const MachineBasicBlock *Succ : Cur->successors()) {
+      if (MDT->isReachableFromEntry(Succ) &&
+          !StackAddrOut.test(Succ->getNumber())) {
+        StackAddrOut.set(Succ->getNumber());
+        StackAddrWL.push_back(Succ);
+      }
+    }
+  }
+  // Now check indirect stack accesses only in blocks reachable from a stack
+  // address / FI / SP / CSR / call definition.
+  for (MachineBasicBlock *MBB : RPOT) {
+    if (DirtyBBs.count(MBB))
+      continue;
+    bool StackAddressUsed = false;
+    for (const MachineBasicBlock *Pred : MBB->predecessors()) {
+      if (MDT->isReachableFromEntry(Pred) &&
+          StackAddrOut.test(Pred->getNumber())) {
+        StackAddressUsed = true;
+        break;
+      }
+    }
+    if (!StackAddressUsed)
+      continue;
+    for (const MachineInstr &MI : *MBB) {
+      if (IsDirtyMI(MI, /*StackAddressUsed=*/true)) {
+        DirtyBBs.insert(MBB);
+        break;
+      }
+    }
+  }
+
+  // If Entry itself is dirty or nothing is dirty, multi-point shrink-wrapping
+  // cannot help.
+  if (DirtyBBs.empty() || DirtyBBs.count(Entry))
+    return false;
+
+  // Compute CanReachReturn: blocks that can reach a return, EHPad, loop, or
+  // address-taken block. Blocks outside CanReachReturn are guaranteed acyclic
+  // noreturn regions (e.g., cold panic/trap blocks).
+  BitVector CanReachReturn(MF.getNumBlockIDs(), false);
+  SmallVector<const MachineBasicBlock *, 16> RevWL;
+  for (MachineBasicBlock *MBB : RPOT) {
+    bool IsSeed = MBB->isReturnBlock() || MBB->isEHPad() ||
+                  MBB->hasAddressTaken() || MLI->getLoopFor(MBB) != nullptr;
+    if (!IsSeed) {
+      for (const MachineInstr &MI : MBB->terminators()) {
+        if (MI.isReturn()) {
+          IsSeed = true;
+          break;
+        }
+      }
+    }
+    if (IsSeed && !CanReachReturn.test(MBB->getNumber())) {
+      CanReachReturn.set(MBB->getNumber());
+      RevWL.push_back(MBB);
+    }
+  }
+  while (!RevWL.empty()) {
+    const MachineBasicBlock *Cur = RevWL.pop_back_val();
+    for (const MachineBasicBlock *Pred : Cur->predecessors()) {
+      if (MDT->isReachableFromEntry(Pred) &&
+          !CanReachReturn.test(Pred->getNumber())) {
+        CanReachReturn.set(Pred->getNumber());
+        RevWL.push_back(Pred);
+      }
+    }
+  }
+
+  if (!CanReachReturn.test(Entry->getNumber()))
+    return false;
+
+  SmallVector<MachineBasicBlock *, 8> DirtyRetBBs;
+  SmallVector<MachineBasicBlock *, 8> DirtyNoRetBBs;
+  for (MachineBasicBlock *MBB : RPOT) {
+    if (!DirtyBBs.count(MBB))
+      continue;
+    if (CanReachReturn.test(MBB->getNumber()))
+      DirtyRetBBs.push_back(MBB);
+    else
+      DirtyNoRetBBs.push_back(MBB);
+  }
+
+  const TargetInstrInfo *TII = MF.getSubtarget().getInstrInfo();
+
+  struct SplitRecord {
+    MachineBasicBlock *NewBB;
+    MachineBasicBlock *TargetBB;
+    SmallVector<MachineBasicBlock *, 4> Preds;
+  };
+  SmallVector<SplitRecord, 4> Splits;
+  auto RollbackSplits = [&]() {
+    for (auto &Rec : llvm::reverse(Splits))
+      rollbackRestoreSplit(MF, Rec.NewBB, Rec.TargetBB, Rec.Preds, TII);
+    Splits.clear();
+  };
+
+  SmallSetVector<MachineBasicBlock *, 8> SaveSet;
+  SmallSetVector<MachineBasicBlock *, 8> RestoreSet;
+  DenseMap<const MachineBasicBlock *, BlockFrequency> SplitFreqEstimate;
+
+  MachineBasicBlock *MainSave = nullptr;
+  DenseSet<const MachineBasicBlock *> ActiveRetBBs;
+
+  if (!DirtyRetBBs.empty()) {
+    MainSave = DirtyRetBBs.front();
+    for (MachineBasicBlock *BB : llvm::drop_begin(DirtyRetBBs))
+      MainSave = MDT->findNearestCommonDominator(MainSave, BB);
+
+    while (MainSave && (MainSave->isEHPad() || MLI->getLoopFor(MainSave) ||
+                        EntryFreq < MBFI->getBlockFreq(MainSave) ||
+                        !TFI->canUseAsPrologue(*MainSave))) {
+      MachineDomTreeNode *Node = MDT->getNode(MainSave);
+      if (!Node || !Node->getIDom()) {
+        MainSave = nullptr;
+        break;
+      }
+      MainSave = Node->getIDom()->getBlock();
+    }
+
+    if (!MainSave || MainSave == Entry)
+      return false;
+
+    // Collect all CanReachReturn blocks dominated by MainSave.
+    for (MachineBasicBlock *MBB : RPOT) {
+      if (CanReachReturn.test(MBB->getNumber()) &&
+          MDT->dominates(MainSave, MBB))
+        ActiveRetBBs.insert(MBB);
+    }
+    if (!ActiveRetBBs.count(MainSave))
+      return false;
+
+    // Identify direct return exits inside ActiveRetBBs and outgoing edges to
+    // returning blocks outside ActiveRetBBs.
+    SmallVector<MachineBasicBlock *, 4> DirectRestores;
+    DenseMap<MachineBasicBlock *, SmallVector<MachineBasicBlock *, 4>>
+        ExternalTargets;
+    SmallVector<MachineBasicBlock *, 4> ExternalTargetOrder;
+
+    for (MachineBasicBlock *MBB : RPOT) {
+      if (!ActiveRetBBs.count(MBB))
+        continue;
+      if (MBB->isReturnBlock()) {
+        DirectRestores.push_back(MBB);
+        continue;
+      }
+      for (MachineBasicBlock *Succ : MBB->successors()) {
+        if (CanReachReturn.test(Succ->getNumber()) &&
+            !ActiveRetBBs.count(Succ)) {
+          auto [It, Inserted] = ExternalTargets.try_emplace(Succ);
+          if (Inserted)
+            ExternalTargetOrder.push_back(Succ);
+          It->second.push_back(MBB);
+        }
+      }
+    }
+
+    for (MachineBasicBlock *RetBB : DirectRestores) {
+      if (MLI->getLoopFor(RetBB) || !TFI->canUseAsEpilogue(*RetBB)) {
+        RollbackSplits();
+        return false;
+      }
+      for (const MachineInstr &Term : RetBB->terminators()) {
+        if (IsDirtyMI(Term, /*StackAddressUsed=*/true)) {
+          RollbackSplits();
+          return false;
+        }
+      }
+      RestoreSet.insert(RetBB);
+    }
+
+    for (MachineBasicBlock *Target : ExternalTargetOrder) {
+      auto &ActivePreds = ExternalTargets[Target];
+      // Check if we can place Restore directly in a single predecessor without
+      // splitting Target.
+      bool PlacedDirectly = false;
+      if (ActivePreds.size() == 1) {
+        MachineBasicBlock *Pred = ActivePreds[0];
+        bool AllSuccsCleanExit = true;
+        for (MachineBasicBlock *Succ : Pred->successors()) {
+          unsigned SuccID = Succ->getNumber();
+          if (ActiveRetBBs.count(Succ) || RestoreSet.count(Succ) ||
+              SuccID >= CanReachReturn.size() || !CanReachReturn.test(SuccID)) {
+            AllSuccsCleanExit = false;
+            break;
+          }
+        }
+        bool TermDirty = false;
+        for (const MachineInstr &Term : Pred->terminators()) {
+          if (IsDirtyMI(Term, /*StackAddressUsed=*/true)) {
+            TermDirty = true;
+            break;
+          }
+        }
+        if (AllSuccsCleanExit && !TermDirty && !MLI->getLoopFor(Pred) &&
+            TFI->canUseAsEpilogue(*Pred)) {
+          RestoreSet.insert(Pred);
+          PlacedDirectly = true;
+        }
+      }
+
+      if (!PlacedDirectly) {
+        if (Target->isEHPad() || Target->hasAddressTaken()) {
+          RollbackSplits();
+          return false;
+        }
+        for (MachineBasicBlock *Pred : ActivePreds) {
+          if (!isAnalyzableBB(*TII, *Pred)) {
+            RollbackSplits();
+            return false;
+          }
+        }
+        // Compute a conservative frequency upper bound for the split block
+        // before mutating the CFG.
+        BlockFrequency PredFreqSum(0);
+        for (MachineBasicBlock *Pred : ActivePreds)
+          PredFreqSum += MBFI->getBlockFreq(Pred);
+        BlockFrequency EstFreq =
+            std::min(MBFI->getBlockFreq(Target), PredFreqSum);
+
+        MachineBasicBlock *NewRestore =
+            tryToSplitRestore(Target, ActivePreds, TII);
+        Splits.push_back({NewRestore, Target, ActivePreds});
+        CanReachReturn.resize(MF.getNumBlockIDs(), false);
+        CanReachReturn.set(NewRestore->getNumber());
+        if (!TFI->canUseAsEpilogue(*NewRestore)) {
+          RollbackSplits();
+          return false;
+        }
+        SplitFreqEstimate[NewRestore] = EstFreq;
+        RestoreSet.insert(NewRestore);
+      }
+    }
+
+    SaveSet.insert(MainSave);
+  }
+
+  // Cover dirty noreturn blocks.
+  if (!DirtyNoRetBBs.empty()) {
+    // Compute blocks that have an active frame coming out of MainSave before
+    // any Restore.
+    DenseSet<const MachineBasicBlock *> ActiveFrameOut;
+    if (MainSave) {
+      SmallVector<const MachineBasicBlock *, 16> WL;
+      if (!RestoreSet.count(MainSave)) {
+        ActiveFrameOut.insert(MainSave);
+        WL.push_back(MainSave);
+      }
+      while (!WL.empty()) {
+        const MachineBasicBlock *Cur = WL.pop_back_val();
+        for (const MachineBasicBlock *Succ : Cur->successors()) {
+          if (RestoreSet.count(Succ))
+            continue;
+          if (ActiveFrameOut.insert(Succ).second)
+            WL.push_back(Succ);
+        }
+      }
+    }
+
+    // Reverse BFS within !CanReachReturn from DirtyNoRetBBs to find all
+    // noreturn blocks that can reach a dirty noreturn block.
+    DenseSet<const MachineBasicBlock *> NeedFrameNoRet;
+    SmallVector<const MachineBasicBlock *, 8> NRWL;
+    for (MachineBasicBlock *BB : DirtyNoRetBBs) {
+      if (NeedFrameNoRet.insert(BB).second)
+        NRWL.push_back(BB);
+    }
+    while (!NRWL.empty()) {
+      const MachineBasicBlock *Cur = NRWL.pop_back_val();
+      for (const MachineBasicBlock *Pred : Cur->predecessors()) {
+        if (MDT->isReachableFromEntry(Pred) &&
+            !CanReachReturn.test(Pred->getNumber()) &&
+            NeedFrameNoRet.insert(Pred).second)
+          NRWL.push_back(Pred);
+      }
+    }
+
+    // Find entry frontier into NeedFrameNoRet (blocks in NeedFrameNoRet with at
+    // least one predecessor outside NeedFrameNoRet).
+    SmallVector<MachineBasicBlock *, 8> Frontier;
+    for (MachineBasicBlock *MBB : RPOT) {
+      if (!NeedFrameNoRet.count(MBB))
+        continue;
+      bool HasOutsidePred = false;
+      for (MachineBasicBlock *Pred : MBB->predecessors()) {
+        if (MDT->isReachableFromEntry(Pred) && !NeedFrameNoRet.count(Pred)) {
+          HasOutsidePred = true;
+          break;
+        }
+      }
+      if (HasOutsidePred)
+        Frontier.push_back(MBB);
+    }
+
+    for (MachineBasicBlock *U : Frontier) {
+      SmallVector<MachineBasicBlock *, 4> CleanPreds;
+      bool HasActivePred = false;
+      for (MachineBasicBlock *Pred : U->predecessors()) {
+        if (!MDT->isReachableFromEntry(Pred))
+          continue;
+        if (NeedFrameNoRet.count(Pred) || ActiveFrameOut.count(Pred))
+          HasActivePred = true;
+        else
+          CleanPreds.push_back(Pred);
+      }
+
+      if (CleanPreds.empty())
+        continue; // Already covered by active frame on all incoming paths.
+
+      if (!HasActivePred) {
+        if (U == Entry || MLI->getLoopFor(U) || !TFI->canUseAsPrologue(*U)) {
+          RollbackSplits();
+          return false;
+        }
+        SaveSet.insert(U);
+      } else {
+        if (U->isEHPad() || U->hasAddressTaken()) {
+          RollbackSplits();
+          return false;
+        }
+        for (MachineBasicBlock *Pred : CleanPreds) {
+          if (!isAnalyzableBB(*TII, *Pred)) {
+            RollbackSplits();
+            return false;
+          }
+        }
+        BlockFrequency EstFreq = MBFI->getBlockFreq(U);
+        MachineBasicBlock *NewSave = tryToSplitRestore(U, CleanPreds, TII);
+        Splits.push_back({NewSave, U, CleanPreds});
+        CanReachReturn.resize(MF.getNumBlockIDs(), false);
+        if (!TFI->canUseAsPrologue(*NewSave)) {
+          RollbackSplits();
+          return false;
+        }
+        SplitFreqEstimate[NewSave] = EstFreq;
+        SaveSet.insert(NewSave);
+      }
+    }
+  }
+
+  if (SaveSet.empty() || SaveSet.count(const_cast<MachineBasicBlock *>(Entry)) ||
+      (HasEHPad && RestoreSet.empty())) {
+    RollbackSplits();
+    return false;
+  }
+
+  if (SaveSet.size() > MaxExtraShrinkWrapSaves ||
+      (MF.getFunction().hasOptSize() &&
+       (SaveSet.size() > 1 || RestoreSet.size() > 1))) {
+    RollbackSplits();
+    return false;
+  }
+
+  // Profitability check: total save frequency must be strictly cheaper than
+  // EntryFreq, and total restore frequency must not exceed EntryFreq.
+  auto GetEstFreq = [&](const MachineBasicBlock *MBB) -> BlockFrequency {
+    auto It = SplitFreqEstimate.find(MBB);
+    if (It != SplitFreqEstimate.end())
+      return It->second;
+    return MBFI->getBlockFreq(MBB);
+  };
+  BlockFrequency TotalSaveFreq(0);
+  for (MachineBasicBlock *S : SaveSet)
+    TotalSaveFreq += GetEstFreq(S);
+  BlockFrequency TotalRestoreFreq(0);
+  for (MachineBasicBlock *R : RestoreSet)
+    TotalRestoreFreq += GetEstFreq(R);
+
+  if (TotalSaveFreq >= EntryFreq || TotalRestoreFreq > EntryFreq) {
+    LLVM_DEBUG(dbgs() << "Multi-point shrink-wrap dropped due to frequency\n");
+    RollbackSplits();
+    return false;
+  }
+
+  // Exact CFG dataflow verification to guarantee balanced prologues/epilogues,
+  // clean exits, active frame at every dirty block, and consistent incoming
+  // frame state at every CFG join (required for CFIInstrInserter).
+  enum class FrameState : uint8_t { Unvisited = 0, Clean = 1, Active = 2 };
+  SmallVector<FrameState, 32> InState(MF.getNumBlockIDs(),
+                                      FrameState::Unvisited);
+  SmallVector<const MachineBasicBlock *, 32> VerifyWL;
+  InState[Entry->getNumber()] = FrameState::Clean;
+  VerifyWL.push_back(Entry);
+
+  while (!VerifyWL.empty()) {
+    const MachineBasicBlock *Cur = VerifyWL.pop_back_val();
+    FrameState St = InState[Cur->getNumber()];
+
+    if (SaveSet.count(const_cast<MachineBasicBlock *>(Cur))) {
+      // Never emit a prologue in an EHPad (where PEI places instructions before
+      // EH_LABEL, causing the unwinder to jump past the prologue).
+      if (St != FrameState::Clean || Cur->isEHPad()) {
+        RollbackSplits();
+        return false;
+      }
+      St = FrameState::Active;
+    }
+
+    if (DirtyBBs.count(Cur) && St != FrameState::Active) {
+      RollbackSplits();
+      return false;
+    }
+
+    if (RestoreSet.count(const_cast<MachineBasicBlock *>(Cur))) {
+      if (St != FrameState::Active) {
+        RollbackSplits();
+        return false;
+      }
+      for (const MachineInstr &Term : Cur->terminators()) {
+        if (IsDirtyMI(Term, /*StackAddressUsed=*/true)) {
+          RollbackSplits();
+          return false;
+        }
+      }
+      St = FrameState::Clean;
+    }
+
+    if (Cur->isReturnBlock() && St != FrameState::Clean) {
+      RollbackSplits();
+      return false;
+    }
+
+    for (const MachineBasicBlock *Succ : Cur->successors()) {
+      unsigned SuccID = Succ->getNumber();
+      if (InState[SuccID] == FrameState::Unvisited) {
+        InState[SuccID] = St;
+        VerifyWL.push_back(Succ);
+      } else if (InState[SuccID] != St) {
+        RollbackSplits();
+        return false;
+      }
+    }
+  }
+
+  if (!Splits.empty()) {
+    MDT->recalculate(MF);
+    MPDT->recalculate(MF);
+    Changed = true;
+  }
+
+  for (MachineBasicBlock *S : SaveSet)
+    OutSavePoints.try_emplace(S);
+  for (MachineBasicBlock *R : RestoreSet)
+    OutRestorePoints.try_emplace(R);
+
+  LLVM_DEBUG({
+    dbgs() << (SplitFPMode ? "Final split-FP shrink wrap candidates:\nSaves:"
+                           : "Final multi-point shrink wrap candidates:\nSaves:");
+    for (MachineBasicBlock *S : SaveSet)
+      dbgs() << ' ' << printMBBReference(*S);
+    dbgs() << "\nRestores:";
+    for (MachineBasicBlock *R : RestoreSet)
+      dbgs() << ' ' << printMBBReference(*R);
+    dbgs() << '\n';
+  });
+  return true;
+}
+
 bool ShrinkWrapImpl::run(MachineFunction &MF) {
   LLVM_DEBUG(dbgs() << "**** Analysing " << MF.getName() << '\n');
 
@@ -971,16 +1592,32 @@ bool ShrinkWrapImpl::run(MachineFunction &MF) {
   bool HasCandidate = performShrinkWrapping(RPOT, RS.get());
   StackAddressUsedBlockInfo.clear();
   Changed = postShrinkWrapping(HasCandidate, MF, RS.get());
-  if (!HasCandidate && !Changed)
-    return false;
-  if (!ArePointsInteresting())
+
+  MachineFrameInfo &MFI = MF.getFrameInfo();
+
+  if (!ArePointsInteresting()) {
+    SaveRestorePoints SavePoints;
+    SaveRestorePoints RestorePoints;
+    if (performMultiPointShrinkWrapping(MF, RPOT, RS.get(), SavePoints,
+                                        RestorePoints, Changed,
+                                        /*SplitFPMode=*/false)) {
+      MFI.setSavePoints(std::move(SavePoints));
+      MFI.setRestorePoints(std::move(RestorePoints));
+      ++NumCandidates;
+    } else if (performMultiPointShrinkWrapping(MF, RPOT, RS.get(), SavePoints,
+                                               RestorePoints, Changed,
+                                               /*SplitFPMode=*/true)) {
+      MFI.setSplitFPPrologue(true);
+      MFI.setSavePoints(std::move(SavePoints));
+      MFI.setRestorePoints(std::move(RestorePoints));
+      ++NumCandidates;
+    }
     return Changed;
+  }
 
   LLVM_DEBUG(dbgs() << "Final shrink wrap candidates:\nSave: "
                     << printMBBReference(*Save) << ' '
                     << "\nRestore: " << printMBBReference(*Restore) << '\n');
-
-  MachineFrameInfo &MFI = MF.getFrameInfo();
 
   // List of CalleeSavedInfo for registers will be added during prologepilog
   // pass

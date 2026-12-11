@@ -120,6 +120,12 @@ static cl::opt<unsigned> CSRCostScale(
     cl::desc("Scale for the callee-saved register cost, in percentage."),
     cl::init(80), cl::Hidden);
 
+static cl::opt<bool> EnableSplitCSRForShrinkWrap(
+    "regalloc-split-csr-for-shrink-wrap",
+    cl::desc("Pre-split live ranges assigned to CSRs around caller-saved "
+             "registers on entry/fast paths to enable shrink-wrapping"),
+    cl::init(true), cl::Hidden);
+
 static cl::opt<unsigned long> GrowRegionComplexityBudget(
     "grow-region-complexity-budget",
     cl::desc("growRegion() does not scale with the number of BB edges, so "
@@ -836,15 +842,16 @@ bool RAGreedy::addThroughConstraints(InterferenceCache::Cursor Intf,
     assert(B < GroupSize && "Array overflow");
     BCS[B].Number = Number;
 
-    // Abort if the spill cannot be inserted at the MBB' start
+    // If a split cannot be inserted at the start of MBB (e.g. EHPad), force
+    // Entry to MustSpill so IntvIn will be 0 and we never insert at MBB's top.
     MachineBasicBlock *MBB = MF->getBlockNumbered(Number);
     auto FirstNonDebugInstr = MBB->getFirstNonDebugInstr();
-    if (FirstNonDebugInstr != MBB->end() &&
+    bool CannotSplitAtTop =
+        FirstNonDebugInstr != MBB->end() &&
         SlotIndex::isEarlierInstr(LIS->getInstructionIndex(*FirstNonDebugInstr),
-                                  SA->getFirstSplitPoint(Number)))
-      return false;
+                                  SA->getFirstSplitPoint(Number));
     // Interference for the live-in value.
-    if (Intf.first() <= Indexes->getMBBStartIdx(Number))
+    if (CannotSplitAtTop || Intf.first() <= Indexes->getMBBStartIdx(Number))
       BCS[B].Entry = SpillPlacement::MustSpill;
     else
       BCS[B].Entry = SpillPlacement::PrefSpill;
@@ -1062,7 +1069,8 @@ BlockFrequency RAGreedy::calcGlobalSplitCost(GlobalSplitCandidate &Cand,
 /// @param UsedCands List of used GlobalCand entries. Every BundleCand value
 ///                  must appear in this list.
 void RAGreedy::splitAroundRegion(LiveRangeEdit &LREdit,
-                                 ArrayRef<unsigned> UsedCands) {
+                                 ArrayRef<unsigned> UsedCands,
+                                 bool SkipIsolateComplement) {
   // These are the intervals created for new global ranges. We may create more
   // intervals for local ranges.
   const unsigned NumGlobalIntvs = LREdit.size();
@@ -1104,7 +1112,8 @@ void RAGreedy::splitAroundRegion(LiveRangeEdit &LREdit,
     // Create separate intervals for isolated blocks with multiple uses.
     if (!IntvIn && !IntvOut) {
       LLVM_DEBUG(dbgs() << printMBBReference(*BI.MBB) << " isolated.\n");
-      if (SA->shouldSplitSingleBlock(BI, SingleInstrs))
+      if (!SkipIsolateComplement &&
+          SA->shouldSplitSingleBlock(BI, SingleInstrs))
         SE->splitSingleBlock(BI);
       continue;
     }
@@ -1330,7 +1339,8 @@ unsigned RAGreedy::calculateRegionSplitCost(const LiveInterval &VirtReg,
 
 MCRegister RAGreedy::doRegionSplit(const LiveInterval &VirtReg,
                                    unsigned BestCand, bool HasCompact,
-                                   SmallVectorImpl<Register> &NewVRegs) {
+                                   SmallVectorImpl<Register> &NewVRegs,
+                                   bool SkipIsolateComplement) {
   SmallVector<unsigned, 8> UsedCands;
   // Prepare split editor.
   LiveRangeEdit LREdit(&VirtReg, NewVRegs, *MF, *LIS, VRM, this, &DeadRemats);
@@ -1364,8 +1374,596 @@ MCRegister RAGreedy::doRegionSplit(const LiveInterval &VirtReg,
     }
   }
 
-  splitAroundRegion(LREdit, UsedCands);
+  splitAroundRegion(LREdit, UsedCands, SkipIsolateComplement);
   return MCRegister();
+}
+
+bool RAGreedy::hasShrinkWrapFastPath() {
+  if (HasShrinkWrapFastPath.has_value())
+    return *HasShrinkWrapFastPath;
+
+  const TargetFrameLowering *TFI = MF->getSubtarget().getFrameLowering();
+  const MachineFrameInfo &MFI = MF->getFrameInfo();
+  if (MF->size() < 2 || !TFI->enableShrinkWrapping(*MF) ||
+      (!MFI.hasCalls() && MFI.getObjectIndexEnd() == 0)) {
+    HasShrinkWrapFastPath = false;
+    return false;
+  }
+
+  bool AllowSplitFP = TFI->supportsSplitFPPrologue(*MF);
+  unsigned FrameSetupOpc = TII->getCallFrameSetupOpcode();
+  unsigned FrameDestroyOpc = TII->getCallFrameDestroyOpcode();
+  auto IsBlockBlockedForFastPath = [&](const MachineBasicBlock &MBB) -> bool {
+    if (MBB.isEHPad())
+      return true;
+    for (const MachineInstr &MI : MBB) {
+      if (MI.isDebugInstr() || MI.isPseudoProbe())
+        continue;
+      if (MI.getOpcode() == TargetOpcode::STATEPOINT ||
+          MI.getOpcode() == TargetOpcode::PATCHPOINT ||
+          MI.getOpcode() == TargetOpcode::STACKMAP)
+        return true;
+      if (MI.getOpcode() == FrameSetupOpc ||
+          MI.getOpcode() == FrameDestroyOpc) {
+        if (!AllowSplitFP)
+          return true;
+        for (unsigned I = 0, E = MI.getNumOperands(); I < E && I < 3; ++I)
+          if (MI.getOperand(I).isImm() && MI.getOperand(I).getImm() != 0)
+            return true;
+        continue;
+      }
+      if (!AllowSplitFP && MI.isCall())
+        return true;
+      for (const MachineOperand &MO : MI.operands()) {
+        if (MO.isFI()) {
+          if (!AllowSplitFP || !MFI.isFixedObjectIndex(MO.getIndex()))
+            return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  const MachineBasicBlock *Entry = &MF->front();
+  if (IsBlockBlockedForFastPath(*Entry)) {
+    HasShrinkWrapFastPath = false;
+    return false;
+  }
+
+  SmallVector<const MachineBasicBlock *, 16> WL;
+  SmallPtrSet<const MachineBasicBlock *, 16> Visited;
+  WL.push_back(Entry);
+  Visited.insert(Entry);
+  bool ReachesReturn = false;
+  while (!WL.empty()) {
+    const MachineBasicBlock *Cur = WL.pop_back_val();
+    if (Cur->isReturnBlock()) {
+      ReachesReturn = true;
+      break;
+    }
+    for (const MachineBasicBlock *Succ : Cur->successors()) {
+      if (Visited.insert(Succ).second && !IsBlockBlockedForFastPath(*Succ))
+        WL.push_back(Succ);
+    }
+  }
+  HasShrinkWrapFastPath = ReachesReturn;
+  return ReachesReturn;
+}
+
+bool RAGreedy::trySplitCSRForShrinkWrap(const LiveInterval &VirtReg,
+                                        AllocationOrder &Order,
+                                        MCRegister CSRPhysReg,
+                                        SmallVectorImpl<Register> &NewVRegs,
+                                        MCRegister &OutDirectReg) {
+  OutDirectReg = MCRegister();
+  if (!EnableSplitCSRForShrinkWrap || MF->getFunction().hasOptSize())
+    return false;
+
+  if (ExtraInfo->getStage(VirtReg) >= RS_Split)
+    return false;
+
+  if (!TRI->isGeneralPurposeRegister(*MF, CSRPhysReg))
+    return false;
+
+  if (!hasShrinkWrapFastPath())
+    return false;
+
+  // Require enough caller-saved registers in the allocation order so splitting
+  // around a caller-saved register does not starve low-register targets (e.g.
+  // i386).
+  unsigned NumCallerSaved = 0;
+  for (MCRegister R : Order) {
+    if (!RegClassInfo.getLastCalleeSavedAlias(R))
+      ++NumCallerSaved;
+  }
+  if (NumCallerSaved < 4)
+    return false;
+
+  BlockFrequency EntryFreq = MBFI->getEntryFreq();
+  if (EntryFreq == BlockFrequency(0))
+    return false;
+
+  SA->analyze(&VirtReg);
+  ArrayRef<SplitAnalysis::BlockInfo> UseBlocks = SA->getUseBlocks();
+  if (UseBlocks.size() + SA->getNumThroughBlocks() < 2)
+    return false;
+
+  // Only consider live ranges that touch Entry or a Return block (i.e. where
+  // assigning a CSR blocks shrink-wrapping or pollutes fast return paths).
+  unsigned EntryNum = MF->front().getNumber();
+  bool LiveAtEntry = false;
+  bool EntryLiveOut = false;
+  SmallVector<unsigned, 4> ReturnBlockNums;
+  for (const SplitAnalysis::BlockInfo &BI : UseBlocks) {
+    unsigned Num = BI.MBB->getNumber();
+    if (Num == EntryNum) {
+      LiveAtEntry = true;
+      EntryLiveOut = BI.LiveOut;
+    }
+    if (BI.MBB->isReturnBlock())
+      ReturnBlockNums.push_back(Num);
+  }
+  if (!LiveAtEntry && SA->getThroughBlocks().test(EntryNum)) {
+    LiveAtEntry = true;
+    EntryLiveOut = true;
+  }
+
+  if (!LiveAtEntry && ReturnBlockNums.empty())
+    return false;
+
+  Register Hint = MRI->getSimpleHint(VirtReg.reg());
+  const TargetRegisterClass *RC = MRI->getRegClass(VirtReg.reg());
+  MCRegister PhysHint =
+      (Hint && Hint.isPhysical() && RC->contains(Hint.asMCReg()) &&
+       !MRI->isReserved(Hint.asMCReg()) &&
+       !RegClassInfo.getLastCalleeSavedAlias(Hint.asMCReg()))
+          ? Hint.asMCReg()
+          : MCRegister();
+
+  // Lazily-built index mapping BundleID -> (UseBlock indices / ThroughBlocks)
+  // so the compact prefix-split fallback runs in O(degree) per bundle instead
+  // of scanning all blocks on every BFS step.
+  bool BuiltBundleIndex = false;
+  DenseMap<unsigned, SmallVector<unsigned, 4>> BundleToUseIdx;
+  DenseMap<unsigned, SmallVector<unsigned, 4>> BundleToThroughBlk;
+  auto EnsureBundleIndex = [&]() {
+    if (BuiltBundleIndex)
+      return;
+    BuiltBundleIndex = true;
+    for (unsigned I = 0; I != UseBlocks.size(); ++I) {
+      const SplitAnalysis::BlockInfo &BI = UseBlocks[I];
+      unsigned N = BI.MBB->getNumber();
+      if (BI.LiveIn)
+        BundleToUseIdx[Bundles->getBundle(N, false)].push_back(I);
+      if (BI.LiveOut) {
+        unsigned OutB = Bundles->getBundle(N, true);
+        if (!BI.LiveIn || OutB != Bundles->getBundle(N, false))
+          BundleToUseIdx[OutB].push_back(I);
+      }
+    }
+    for (int N : SA->getThroughBlocks().set_bits()) {
+      unsigned InB = Bundles->getBundle(N, false);
+      unsigned OutB = Bundles->getBundle(N, true);
+      BundleToThroughBlk[InB].push_back(N);
+      if (OutB != InB)
+        BundleToThroughBlk[OutB].push_back(N);
+    }
+  };
+
+  // Compute boundary copy cost when the complement interval will be assigned
+  // to the already-known-free CSR (CSRPhysReg) with zero interior spills.
+  auto CalcComplementCSRCost = [&](GlobalSplitCandidate &Cand) {
+    BlockFrequency BoundaryCost(0);
+    const BitVector &LiveBundles = Cand.LiveBundles;
+    for (unsigned I = 0; I != UseBlocks.size(); ++I) {
+      const SplitAnalysis::BlockInfo &BI = UseBlocks[I];
+      unsigned Number = BI.MBB->getNumber();
+      bool RegIn = BI.LiveIn && LiveBundles[Bundles->getBundle(Number, false)];
+      bool RegOut = BI.LiveOut && LiveBundles[Bundles->getBundle(Number, true)];
+      if (!RegIn && !RegOut)
+        continue;
+      Cand.Intf.moveToBlock(Number);
+      if (RegIn && RegOut) {
+        if (Cand.Intf.hasInterference()) {
+          BoundaryCost += SpillPlacer->getBlockFrequency(Number);
+          BoundaryCost += SpillPlacer->getBlockFrequency(Number);
+        }
+      } else if (BI.LiveIn && BI.LiveOut) {
+        BoundaryCost += SpillPlacer->getBlockFrequency(Number);
+      } else if (RegOut && Cand.Intf.hasInterference() &&
+                 Cand.Intf.last() > BI.FirstInstr) {
+        BoundaryCost += SpillPlacer->getBlockFrequency(Number);
+      } else if (RegIn && Cand.Intf.hasInterference() &&
+                 Cand.Intf.first() < BI.LastInstr) {
+        BoundaryCost += SpillPlacer->getBlockFrequency(Number);
+      }
+    }
+    for (unsigned Number : Cand.ActiveBlocks) {
+      bool RegIn = LiveBundles[Bundles->getBundle(Number, false)];
+      bool RegOut = LiveBundles[Bundles->getBundle(Number, true)];
+      if (!RegIn && !RegOut)
+        continue;
+      if (RegIn && RegOut) {
+        Cand.Intf.moveToBlock(Number);
+        if (Cand.Intf.hasInterference()) {
+          BoundaryCost += SpillPlacer->getBlockFrequency(Number);
+          BoundaryCost += SpillPlacer->getBlockFrequency(Number);
+        }
+      } else {
+        BoundaryCost += SpillPlacer->getBlockFrequency(Number);
+      }
+    }
+    return BoundaryCost;
+  };
+
+  unsigned NumCands = 0;
+  unsigned BestCand = NoCand;
+  BlockFrequency BestCost = BlockFrequency::max();
+  // Threshold: splitting is worthwhile when boundary copies are cheaper than
+  // saving/restoring CSRs on the fast path (~1.5x EntryFreq, or ~2.0x when
+  // also matching a caller-saved argument/return hint).
+  BlockFrequency BaseThreshold = EntryFreq + EntryFreq * BranchProbability(1, 2);
+  BlockFrequency HintThreshold = EntryFreq + EntryFreq;
+
+  // If a caller-saved register is completely free for VirtReg (which can happen
+  // when VirtReg picked a CSR solely due to a copy hint to a slow-path CSR),
+  // prefer assigning the caller-saved register directly instead of splitting.
+  {
+    HintsInfo HInfo;
+    collectHintInfo(VirtReg.reg(), HInfo);
+    BlockFrequency BrokenCSRHintFreq = getBrokenHintFreq(HInfo, MCRegister());
+    BlockFrequency KeptCSRHintFreq = getBrokenHintFreq(HInfo, CSRPhysReg);
+    BlockFrequency CSRCopyFreq =
+        BrokenCSRHintFreq > KeptCSRHintFreq
+            ? BrokenCSRHintFreq - KeptCSRHintFreq
+            : BlockFrequency(0);
+    if (CSRCopyFreq < BaseThreshold) {
+      MCRegister FreeCallerSaved;
+      if (PhysHint && !Matrix->checkInterference(VirtReg, PhysHint)) {
+        FreeCallerSaved = PhysHint;
+      } else {
+        for (MCRegister CandReg : Order) {
+          if (!CandReg || RegClassInfo.getLastCalleeSavedAlias(CandReg))
+            continue;
+          if (!Matrix->checkInterference(VirtReg, CandReg)) {
+            FreeCallerSaved = CandReg;
+            break;
+          }
+        }
+      }
+      if (FreeCallerSaved) {
+        LLVM_DEBUG(dbgs() << "Direct caller-saved "
+                          << printReg(FreeCallerSaved, TRI) << " instead of CSR "
+                          << printReg(CSRPhysReg, TRI) << " for "
+                          << printReg(VirtReg.reg(), TRI) << '\n');
+        OutDirectReg = FreeCallerSaved;
+        return true;
+      }
+    }
+  }
+
+  for (MCRegister CandReg : Order) {
+    if (!CandReg || RegClassInfo.getLastCalleeSavedAlias(CandReg))
+      continue;
+
+    if (NumCands == IntfCache.getMaxCursors())
+      break;
+    if (GlobalCand.size() <= NumCands)
+      GlobalCand.resize(NumCands + 1);
+    GlobalSplitCandidate &Cand = GlobalCand[NumCands];
+    Cand.reset(IntfCache, CandReg);
+
+    // Identify loops that contain any interference with CandReg. Keeping the
+    // entire loop in the free CSR complement avoids inserting copies on every
+    // loop iteration.
+    SmallPtrSet<const MachineLoop *, 8> InterferingLoops;
+    auto MarkInterferingLoops = [&](unsigned BlockNum) {
+      MachineBasicBlock *MBB = MF->getBlockNumbered(BlockNum);
+      MachineLoop *L = Loops->getLoopFor(MBB);
+      if (!L)
+        return;
+      Cand.Intf.moveToBlock(BlockNum);
+      if (!Cand.Intf.hasInterference())
+        return;
+      for (; L; L = L->getParentLoop())
+        InterferingLoops.insert(L);
+    };
+    for (const SplitAnalysis::BlockInfo &BI : UseBlocks)
+      MarkInterferingLoops(BI.MBB->getNumber());
+    for (int BlockNum : SA->getThroughBlocks().set_bits())
+      MarkInterferingLoops(BlockNum);
+
+    SpillPlacer->prepare(Cand.LiveBundles);
+    BlockFrequency StaticCost;
+    if (!addSplitConstraints(Cand.Intf, StaticCost))
+      continue;
+    if (!InterferingLoops.empty()) {
+      // Override constraints for blocks inside interfering loops so
+      // SpillPlacer keeps them in the CSR complement instead of toggling
+      // between CandReg and CSR inside the loop.
+      SmallVector<SpillPlacement::BlockConstraint, 8> LoopOverrides;
+      for (const SplitAnalysis::BlockInfo &BI : UseBlocks) {
+        unsigned BlockNum = BI.MBB->getNumber();
+        if (InterferingLoops.count(Loops->getLoopFor(BI.MBB))) {
+          SpillPlacement::BlockConstraint BC;
+          BC.Number = BlockNum;
+          BC.Entry = SpillPlacement::MustSpill;
+          BC.Exit = SpillPlacement::MustSpill;
+          BC.ChangesValue = BI.FirstDef.isValid();
+          LoopOverrides.push_back(BC);
+        }
+      }
+      for (int BlockNum : SA->getThroughBlocks().set_bits()) {
+        if (InterferingLoops.count(
+                Loops->getLoopFor(MF->getBlockNumbered(BlockNum)))) {
+          SpillPlacement::BlockConstraint BC;
+          BC.Number = BlockNum;
+          BC.Entry = SpillPlacement::MustSpill;
+          BC.Exit = SpillPlacement::MustSpill;
+          BC.ChangesValue = false;
+          LoopOverrides.push_back(BC);
+        }
+      }
+      if (!LoopOverrides.empty()) {
+        SpillPlacer->addConstraints(LoopOverrides);
+        if (!SpillPlacer->scanActiveBundles())
+          continue;
+      }
+    }
+    // Account for the prologue/epilogue CSR save+restore cost by adding an
+    // extra PrefReg bias on clean Entry/Return boundaries so SpillPlacer does
+    // not give up on a 50/50 split whose boundary copy is cheaper than a CSR.
+    {
+      SmallVector<SpillPlacement::BlockConstraint, 4> GoalBias;
+      if (LiveAtEntry) {
+        Cand.Intf.moveToBlock(EntryNum);
+        bool EntryClean = !Cand.Intf.hasInterference();
+        if (!EntryClean) {
+          for (const SplitAnalysis::BlockInfo &BI : UseBlocks) {
+            if (BI.MBB->getNumber() == EntryNum) {
+              EntryClean = BI.LiveOut && Cand.Intf.last() <= BI.FirstInstr;
+              break;
+            }
+          }
+        }
+        if (EntryClean) {
+          SpillPlacement::BlockConstraint BC;
+          BC.Number = EntryNum;
+          BC.Entry = SpillPlacement::DontCare;
+          BC.Exit = SpillPlacement::PrefReg;
+          BC.ChangesValue = false;
+          GoalBias.push_back(BC);
+        }
+      }
+      for (unsigned RetNum : ReturnBlockNums) {
+        Cand.Intf.moveToBlock(RetNum);
+        bool RetClean = !Cand.Intf.hasInterference();
+        if (!RetClean) {
+          for (const SplitAnalysis::BlockInfo &BI : UseBlocks) {
+            if (BI.MBB->getNumber() == RetNum) {
+              RetClean = BI.LiveIn && Cand.Intf.first() >= BI.LastInstr;
+              break;
+            }
+          }
+        }
+        if (RetClean) {
+          SpillPlacement::BlockConstraint BC;
+          BC.Number = RetNum;
+          BC.Entry = SpillPlacement::PrefReg;
+          BC.Exit = SpillPlacement::DontCare;
+          BC.ChangesValue = false;
+          GoalBias.push_back(BC);
+        }
+      }
+      // Also bias clean non-loop blocks (both use-blocks and through-blocks)
+      // that have a successor where VirtReg is dead (e.g. a nil-check followed
+      // by a fast-return guard). Keeping CandReg live-out pushes the CSR copy
+      // into the slow successor instead of polluting the fast-return guard.
+      auto MaybeAddEarlyExitBias = [&](unsigned BlockNum,
+                                       const SplitAnalysis::BlockInfo *BI) {
+        if (BlockNum == EntryNum)
+          return;
+        MachineBasicBlock *MBB = MF->getBlockNumbered(BlockNum);
+        if (Loops->getLoopFor(MBB))
+          return;
+        Cand.Intf.moveToBlock(BlockNum);
+        bool CleanOut = !Cand.Intf.hasInterference();
+        if (!CleanOut && BI)
+          CleanOut = BI->LiveOut && Cand.Intf.last() <= BI->FirstInstr;
+        if (!CleanOut)
+          return;
+        for (const MachineBasicBlock *Succ : MBB->successors()) {
+          if (!VirtReg.liveAt(Indexes->getMBBStartIdx(Succ))) {
+            SpillPlacement::BlockConstraint BC;
+            BC.Number = BlockNum;
+            BC.Entry = SpillPlacement::DontCare;
+            BC.Exit = SpillPlacement::PrefReg;
+            BC.ChangesValue = false;
+            GoalBias.push_back(BC);
+            return;
+          }
+        }
+      };
+      for (const SplitAnalysis::BlockInfo &BI : UseBlocks) {
+        if (BI.LiveOut)
+          MaybeAddEarlyExitBias(BI.MBB->getNumber(), &BI);
+      }
+      for (int BlockNum : SA->getThroughBlocks().set_bits())
+        MaybeAddEarlyExitBias(BlockNum, nullptr);
+      if (!GoalBias.empty()) {
+        SpillPlacer->addConstraints(GoalBias);
+        SpillPlacer->scanActiveBundles();
+      }
+    }
+    bool Grew = growRegion(Cand);
+    SpillPlacer->finish();
+
+    // Require that splitting actually removes the CSR from Entry (if live
+    // there) or from a Return block.
+    bool CoversGoal = false;
+    if (Grew && Cand.LiveBundles.any()) {
+      if (LiveAtEntry) {
+        if (EntryLiveOut && Cand.LiveBundles[Bundles->getBundle(EntryNum, true)])
+          CoversGoal = true;
+      } else {
+        for (unsigned RetNum : ReturnBlockNums) {
+          if (Cand.LiveBundles[Bundles->getBundle(RetNum, false)]) {
+            CoversGoal = true;
+            break;
+          }
+        }
+      }
+    }
+    BlockFrequency Threshold =
+        (CandReg == PhysHint) ? HintThreshold : BaseThreshold;
+    bool ValidCand = CoversGoal;
+    BlockFrequency Cost = ValidCand ? CalcComplementCSRCost(Cand)
+                                    : BlockFrequency::max();
+
+    // If SpillPlacer failed to cover Entry or included scattered slow-path
+    // regions that pushed Cost >= Threshold, try a compact fast-path prefix
+    // split (Entry + clean early-exit guard blocks) so the entire slow path
+    // stays in the free CSR with a single boundary copy.
+    if (EntryLiveOut && (!ValidCand || Cost >= Threshold)) {
+      EnsureBundleIndex();
+      auto CanBundleBeLive = [&](unsigned BundleID) -> bool {
+        if (auto It = BundleToUseIdx.find(BundleID);
+            It != BundleToUseIdx.end()) {
+          for (unsigned I : It->second) {
+            const SplitAnalysis::BlockInfo &BI = UseBlocks[I];
+            unsigned N = BI.MBB->getNumber();
+            if (InterferingLoops.count(Loops->getLoopFor(BI.MBB)))
+              return false;
+            Cand.Intf.moveToBlock(N);
+            if (BI.LiveIn && Bundles->getBundle(N, false) == BundleID) {
+              auto FirstNonDbg = BI.MBB->getFirstNonDebugInstr();
+              bool NoTop = FirstNonDbg != BI.MBB->end() &&
+                           SlotIndex::isEarlierInstr(
+                               LIS->getInstructionIndex(*FirstNonDbg),
+                               SA->getFirstSplitPoint(N));
+              if (NoTop ||
+                  (Cand.Intf.hasInterference() &&
+                   (Cand.Intf.first() <= Indexes->getMBBStartIdx(N) ||
+                    SlotIndex::isEarlierInstr(BI.FirstInstr,
+                                              SA->getFirstSplitPoint(N)))))
+                return false;
+            }
+            if (BI.LiveOut && Bundles->getBundle(N, true) == BundleID) {
+              if (Cand.Intf.hasInterference() &&
+                  Cand.Intf.last() >= SA->getLastSplitPoint(N))
+                return false;
+            }
+          }
+        }
+        if (auto It = BundleToThroughBlk.find(BundleID);
+            It != BundleToThroughBlk.end()) {
+          for (unsigned N : It->second) {
+            MachineBasicBlock *MBB = MF->getBlockNumbered(N);
+            if (InterferingLoops.count(Loops->getLoopFor(MBB)))
+              return false;
+            Cand.Intf.moveToBlock(N);
+            if (Bundles->getBundle(N, false) == BundleID) {
+              auto FirstNonDbg = MBB->getFirstNonDebugInstr();
+              bool NoTop = FirstNonDbg != MBB->end() &&
+                           SlotIndex::isEarlierInstr(
+                               LIS->getInstructionIndex(*FirstNonDbg),
+                               SA->getFirstSplitPoint(N));
+              if (NoTop || (Cand.Intf.hasInterference() &&
+                            Cand.Intf.first() <= Indexes->getMBBStartIdx(N)))
+                return false;
+            }
+            if (Bundles->getBundle(N, true) == BundleID) {
+              if (Cand.Intf.hasInterference() &&
+                  Cand.Intf.last() >= SA->getLastSplitPoint(N))
+                return false;
+            }
+          }
+        }
+        return true;
+      };
+
+      BitVector PrefixBundles(Bundles->getNumBundles(), false);
+      unsigned EntryExit = Bundles->getBundle(EntryNum, true);
+      if (CanBundleBeLive(EntryExit)) {
+        PrefixBundles.set(EntryExit);
+        SmallVector<const MachineBasicBlock *, 8> WL;
+        SmallPtrSet<const MachineBasicBlock *, 8> Visited;
+        WL.push_back(&MF->front());
+        Visited.insert(&MF->front());
+        while (!WL.empty()) {
+          const MachineBasicBlock *Cur = WL.pop_back_val();
+          for (const MachineBasicBlock *Succ : Cur->successors()) {
+            if (!Visited.insert(Succ).second)
+              continue;
+            unsigned SN = Succ->getNumber();
+            if (Loops->getLoopFor(Succ))
+              continue;
+            if (!VirtReg.liveAt(Indexes->getMBBStartIdx(Succ)))
+              continue;
+            Cand.Intf.moveToBlock(SN);
+            if (Cand.Intf.hasInterference())
+              continue;
+            bool HasDeadSucc = false;
+            for (const MachineBasicBlock *SS : Succ->successors()) {
+              if (!VirtReg.liveAt(Indexes->getMBBStartIdx(SS))) {
+                HasDeadSucc = true;
+                break;
+              }
+            }
+            if (!HasDeadSucc)
+              continue;
+            unsigned SExit = Bundles->getBundle(SN, true);
+            if (CanBundleBeLive(SExit)) {
+              PrefixBundles.set(SExit);
+              WL.push_back(Succ);
+            }
+          }
+        }
+
+        // Populate ActiveBlocks for the prefix bundles and evaluate cost.
+        Cand.LiveBundles = std::move(PrefixBundles);
+        Cand.ActiveBlocks.clear();
+        for (int N : SA->getThroughBlocks().set_bits()) {
+          if (Cand.LiveBundles[Bundles->getBundle(N, false)] ||
+              Cand.LiveBundles[Bundles->getBundle(N, true)])
+            Cand.ActiveBlocks.push_back(N);
+        }
+        ValidCand = true;
+        Cost = CalcComplementCSRCost(Cand);
+      }
+    }
+
+    if (!ValidCand)
+      continue;
+    LLVM_DEBUG(dbgs() << "  CSR-split cand " << printReg(CandReg, TRI)
+                      << " cost=" << printBlockFreq(*MBFI, Cost)
+                      << " thresh=" << printBlockFreq(*MBFI, Threshold) << '\n');
+    if (Cost >= Threshold)
+      continue;
+
+    // Slightly prefer matching hint register on ties / very close costs.
+    BlockFrequency EffectiveCost = Cost;
+    if (CandReg != PhysHint && PhysHint)
+      EffectiveCost += EntryFreq * BranchProbability(1, 16);
+
+    if (EffectiveCost < BestCost) {
+      BestCost = EffectiveCost;
+      BestCand = NumCands;
+    }
+    ++NumCands;
+  }
+
+  if (BestCand == NoCand)
+    return false;
+
+  LLVM_DEBUG(dbgs() << "Pre-splitting " << printReg(VirtReg.reg(), TRI)
+                    << " around caller-saved "
+                    << printReg(GlobalCand[BestCand].PhysReg, TRI)
+                    << " instead of CSR " << printReg(CSRPhysReg, TRI)
+                    << " (cost=" << printBlockFreq(*MBFI, BestCost) << ")\n");
+  doRegionSplit(VirtReg, BestCand, /*HasCompact=*/false, NewVRegs,
+                /*SkipIsolateComplement=*/true);
+  return true;
 }
 
 // VirtReg has a physical Hint, this function tries to split VirtReg around
@@ -2559,6 +3157,26 @@ void RAGreedy::tryHintRecoloring(const LiveInterval &VirtReg) {
                                 Matrix->checkInterference(LI, PhysReg)))
       continue;
 
+    // Avoid recoloring a caller-saved live range to a CSR if it touches Entry
+    // or a Return block, as that would undo shrink-wrap pre-splitting.
+    if (EnableSplitCSRForShrinkWrap && CurrPhys != PhysReg &&
+        !MF->getFunction().hasOptSize() &&
+        TRI->isGeneralPurposeRegister(*MF, PhysReg) &&
+        !RegClassInfo.getLastCalleeSavedAlias(CurrPhys) &&
+        RegClassInfo.getLastCalleeSavedAlias(PhysReg) &&
+        hasShrinkWrapFastPath()) {
+      bool TouchesEntryOrRet = false;
+      for (const MachineOperand &MO : MRI->reg_nodbg_operands(Reg)) {
+        const MachineBasicBlock *MBB = MO.getParent()->getParent();
+        if (MBB == &MF->front() || MBB->isReturnBlock()) {
+          TouchesEntryOrRet = true;
+          break;
+        }
+      }
+      if (TouchesEntryOrRet)
+        continue;
+    }
+
     LLVM_DEBUG(dbgs() << printReg(Reg, TRI) << '(' << printReg(CurrPhys, TRI)
                       << ") is recolorable.\n");
 
@@ -2658,6 +3276,12 @@ MCRegister RAGreedy::selectOrSplitImpl(const LiveInterval &VirtReg,
     // When NewVRegs is not empty, we may have made decisions such as evicting
     // a virtual register, go with the earlier decisions and use the physical
     // register.
+    if (NewVRegs.empty() && RegClassInfo.getLastCalleeSavedAlias(PhysReg)) {
+      MCRegister DirectReg;
+      if (trySplitCSRForShrinkWrap(VirtReg, Order, PhysReg, NewVRegs,
+                                   DirectReg))
+        return DirectReg;
+    }
     if (CSRCost.getFrequency() &&
         EvictAdvisor->isUnusedCalleeSavedReg(PhysReg) && NewVRegs.empty()) {
       MCRegister CSRReg = tryAssignCSRFirstTime(VirtReg, Order, PhysReg,
@@ -2983,6 +3607,7 @@ bool RAGreedy::run(MachineFunction &mf) {
   IntfCache.init(MF, Matrix->getLiveUnions(), Indexes, LIS, TRI);
   GlobalCand.resize(32);  // This will grow as needed.
   SetOfBrokenHints.clear();
+  HasShrinkWrapFastPath.reset();
 
   allocatePhysRegs();
   tryHintsRecoloring();

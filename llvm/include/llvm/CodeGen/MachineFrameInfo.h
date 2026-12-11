@@ -349,6 +349,11 @@ private:
   /// Not empty, if shrink-wrapping found a better place for the epilogue.
   SaveRestorePoints RestorePoints;
 
+  /// True when shrink-wrapping keeps a minimal frame-pointer setup/teardown
+  /// at function entry/returns and defers CSR saves/restores and local stack
+  /// allocation to SavePoints/RestorePoints.
+  bool SplitFPPrologue = false;
+
   /// Size of the UnsafeStack Frame
   uint64_t UnsafeStackSize = 0;
 
@@ -878,6 +883,9 @@ public:
   void setRestorePoints(SaveRestorePoints NewRestorePoints) {
     RestorePoints = std::move(NewRestorePoints);
   }
+
+  bool isSplitFPPrologue() const { return SplitFPPrologue; }
+  void setSplitFPPrologue(bool V) { SplitFPPrologue = V; }
 
   void clearSavePoints() { SavePoints.clear(); }
   void clearRestorePoints() { RestorePoints.clear(); }
